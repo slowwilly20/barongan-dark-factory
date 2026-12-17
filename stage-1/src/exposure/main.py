@@ -138,7 +138,7 @@ def run_idempotent(fn, *args):
 
 @app.get("/health")
 async def health():
-    return Response(status_code=200)
+    return {"status": "ok"}
 
 
 @app.post("/tokens", status_code=200)

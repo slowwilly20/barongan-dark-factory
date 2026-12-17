@@ -51,7 +51,9 @@ def auth(tok: str, key: str | None = None) -> dict[str, str]:
 
 def test_health_and_reset_validation(client_and_db):
     client, _, _ = client_and_db
-    assert client.get("/health").status_code == 200
+    health_response = client.get("/health")
+    assert health_response.status_code == 200
+    assert health_response.json() == {"status": "ok"}
 
     reset_default(client)
     # Invalid reset bodies must return 422 and preserve existing state
