@@ -381,6 +381,14 @@ def test_plans_summary_export_import_and_crash_restart(client_and_db):
     # Export state
     exported = client.get("/_test/export").json()
 
+    # A non-ASCII digest must be rejected as validation, without changing state.
+    invalid_digest = dict(exported)
+    invalid_digest["digest"] = "\u00e9"
+    r = client.post("/_test/import", json=invalid_digest)
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "validation_failed"
+    assert client.get("/summary", headers=auth("tok-ops")).json()["open_exposures"] == 4
+
     # Simulate abrupt restart: close SQLite and re-instantiate Storage from disk!
     from exposure.storage import Storage
 

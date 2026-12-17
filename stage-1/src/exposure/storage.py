@@ -216,6 +216,12 @@ class ServiceState:
         digest = data["digest"]
         if not isinstance(digest, str):
             raise ValueError("invalid export digest")
+        if (
+            len(digest) != 64
+            or not digest.isascii()
+            or any(char not in "0123456789abcdef" for char in digest)
+        ):
+            raise ValueError("invalid export digest")
         payload_without_digest = {k: v for k, v in data.items() if k != "digest"}
         expected_digest = _compute_export_digest(payload_without_digest)
         if not hmac.compare_digest(digest, expected_digest):
@@ -601,6 +607,7 @@ class Storage:
         self._db_path = db_path or default_db_path()
         Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
+        self._query_cache: Optional[dict[str, Any]] = None
         self._conn = sqlite3.connect(
             self._db_path,
             check_same_thread=False,
@@ -965,6 +972,7 @@ class Storage:
 
     def _commit(self) -> None:
         self._conn.execute("COMMIT")
+        self._query_cache = None
 
     def _rollback(self) -> None:
         try:
@@ -1735,23 +1743,33 @@ class Storage:
         after: Optional[tuple[str, str]],
     ) -> tuple[list[dict[str, Any]], bool]:
         with self._lock:
+            query_cache = self._get_query_cache_locked()
             day = self._state.highest_day
-            items: list[OpenExposure] = []
-            for exp in self._state.open_exposures.values():
-                if deployment_id is not None and exp.deployment_id != deployment_id:
-                    continue
-                if team_id is not None:
-                    dep = self._state.deployments[exp.deployment_id]
-                    if dep.team_id != team_id:
-                        continue
-                if after is not None and (exp.deployment_id, exp.advisory_id) <= after:
-                    continue
-                items.append(exp)
+            if deployment_id is not None:
+                keys = query_cache["by_deployment"].get(deployment_id, [])
+            elif team_id is not None:
+                keys = query_cache["by_team"].get(team_id, [])
+            else:
+                keys = query_cache["all"]
 
-            items.sort(key=lambda e: (e.deployment_id, e.advisory_id))
-            has_more = len(items) > limit
+            start = bisect_right(keys, after) if after is not None else 0
+            page_keys: list[tuple[str, str]] = []
+            index = start
+            while index < len(keys) and len(page_keys) <= limit:
+                key = keys[index]
+                index += 1
+                if (
+                    team_id is not None
+                    and deployment_id is not None
+                    and self._state.deployments[key[0]].team_id != team_id
+                ):
+                    continue
+                page_keys.append(key)
+
+            has_more = len(page_keys) > limit
             result: list[dict[str, Any]] = []
-            for exp in items[:limit]:
+            for key in page_keys[:limit]:
+                exp = self._state.open_exposures[key]
                 adv = self._state.advisories[exp.advisory_id]
                 result.append(
                     {
@@ -1767,14 +1785,18 @@ class Storage:
                 )
             return result, has_more
 
-    def compute_summary(self) -> dict[str, Any]:
-        with self._lock:
+    def _get_query_cache_locked(self) -> dict[str, Any]:
+        if self._query_cache is None:
+            all_keys: list[tuple[str, str]] = []
+            by_deployment: dict[str, list[tuple[str, str]]] = {}
+            by_team: dict[str, list[tuple[str, str]]] = {}
             day = self._state.highest_day
-            open_count = len(self._state.open_exposures)
             overdue_count = 0
             exploited_count = 0
             risk = 0
-            for exp in self._state.open_exposures.values():
+
+            for key in sorted(self._state.open_exposures):
+                exp = self._state.open_exposures[key]
                 dep = self._state.deployments[exp.deployment_id]
                 adv = self._state.advisories[exp.advisory_id]
                 is_exploited = adv.exploited_day is not None
@@ -1783,20 +1805,34 @@ class Storage:
                     overdue_count += 1
                 if is_exploited:
                     exploited_count += 1
-                weight = compute_weight(
+                risk += compute_weight(
                     dep.criticality,
                     adv.severity,
                     is_exploited and adv.exploited_day <= day,
                     is_overdue,
                 )
-                risk += weight
-            return {
-                "day": day,
-                "open_exposures": open_count,
-                "overdue": overdue_count,
-                "exploited_open": exploited_count,
-                "risk": risk,
+
+                all_keys.append(key)
+                by_deployment.setdefault(exp.deployment_id, []).append(key)
+                by_team.setdefault(dep.team_id, []).append(key)
+
+            self._query_cache = {
+                "all": all_keys,
+                "by_deployment": by_deployment,
+                "by_team": by_team,
+                "summary": {
+                    "day": day,
+                    "open_exposures": len(all_keys),
+                    "overdue": overdue_count,
+                    "exploited_open": exploited_count,
+                    "risk": risk,
+                },
             }
+        return self._query_cache
+
+    def compute_summary(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._get_query_cache_locked()["summary"])
 
     # --- Test state endpoints ---
 
