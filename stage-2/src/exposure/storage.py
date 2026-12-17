@@ -1,0 +1,2417 @@
+"""Crash-safe SQLite-backed storage layer for the Exposure service."""
+from __future__ import annotations
+
+from bisect import bisect_right
+from copy import deepcopy
+from functools import cmp_to_key
+import hashlib
+import hmac
+import json
+import os
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import RLock
+from typing import Any, Optional
+
+from .models import (
+    Advisory,
+    Change,
+    Deployment,
+    IdempotencyRecord,
+    OpenExposure,
+    Plan,
+    RangeModel,
+    Release,
+    Scan,
+    Team,
+    Freeze,
+    Yank,
+    compute_fix_by,
+    compute_weight,
+    parse_version,
+    validate_id,
+    validate_idempotency_key,
+    validate_ecosystem,
+    validate_package_name,
+    validate_version,
+    version_compare,
+    version_in_any_range,
+)
+
+LEGACY_EXPORT_FORMAT = "exposure-stage1-v1"
+EXPORT_FORMAT = "exposure-stage2-v1"
+LEGACY_EXPORT_KEYS = {
+    "format",
+    "digest",
+    "highest_day",
+    "feed_token",
+    "scanner_token",
+    "ops_token",
+    "used_tokens",
+    "teams",
+    "deployments",
+    "releases",
+    "advisories",
+    "open_exposures",
+    "scans",
+    "changes",
+    "plans",
+    "idempotency_keys",
+}
+EXPORT_KEYS = LEGACY_EXPORT_KEYS | {"yanked_releases", "freezes"}
+
+
+def _compute_export_digest(payload: dict[str, Any], export_format: str = EXPORT_FORMAT) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(f"{export_format}:".encode("ascii") + canonical).hexdigest()
+
+
+def _upgrade_stage1_export(data: dict[str, Any]) -> dict[str, Any]:
+    if set(data.keys()) != LEGACY_EXPORT_KEYS or data.get("format") != LEGACY_EXPORT_FORMAT:
+        raise ValueError("invalid stage-1 export")
+    digest = data.get("digest")
+    payload = {key: value for key, value in data.items() if key != "digest"}
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or not digest.isascii()
+        or any(char not in "0123456789abcdef" for char in digest)
+        or not hmac.compare_digest(digest, _compute_export_digest(payload, LEGACY_EXPORT_FORMAT))
+    ):
+        raise ValueError("invalid stage-1 export digest")
+
+    upgraded = deepcopy(data)
+    upgraded["format"] = EXPORT_FORMAT
+    for deployment in upgraded["deployments"]:
+        for package in deployment["packages"]:
+            package["ecosystem"] = "plain"
+    for record in upgraded["releases"]:
+        record["ecosystem"] = "plain"
+    for record in upgraded["advisories"]:
+        record["ecosystem"] = "plain"
+    for record in upgraded["open_exposures"]:
+        record["ecosystem"] = "plain"
+    for scan in upgraded["scans"]:
+        for package in scan["packages"]:
+            package["ecosystem"] = "plain"
+    for plan in upgraded["plans"]:
+        for upgrade in plan["upgrades"]:
+            upgrade["ecosystem"] = "plain"
+    upgraded["yanked_releases"] = []
+    upgraded["freezes"] = []
+    upgraded_payload = {key: value for key, value in upgraded.items() if key != "digest"}
+    upgraded["digest"] = _compute_export_digest(upgraded_payload)
+    return upgraded
+
+
+def default_db_path() -> str:
+    """Resolve the persistent SQLite database path."""
+    explicit = os.environ.get("EXPOSURE_DB_PATH")
+    if explicit:
+        return explicit
+    data_dir = os.environ.get("EXPOSURE_DATA_DIR")
+    if data_dir:
+        return str(Path(data_dir) / "exposure.db")
+    app_data = Path("/app/data")
+    if app_data.parent.exists() and os.access(app_data.parent, os.W_OK):
+        return str(app_data / "exposure.db")
+    return str(Path.cwd() / "data" / "exposure.db")
+
+
+@dataclass
+class ServiceState:
+    """In-memory mirror of persisted service state."""
+
+    teams: dict[str, Team] = field(default_factory=dict)
+    deployments: dict[str, Deployment] = field(default_factory=dict)
+    releases: dict[tuple[str, str, str], Release] = field(default_factory=dict)
+    releases_by_package: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    advisories: dict[str, Advisory] = field(default_factory=dict)
+    advisories_by_package: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    open_exposures: dict[tuple[str, str], OpenExposure] = field(default_factory=dict)
+    scans: list[Scan] = field(default_factory=list)
+    changes: list[Change] = field(default_factory=list)
+    plans: dict[int, Plan] = field(default_factory=dict)
+    idempotency_keys: dict[tuple[str, str], IdempotencyRecord] = field(default_factory=dict)
+    yanked_releases: dict[tuple[str, str, str], Yank] = field(default_factory=dict)
+    freezes: list[Freeze] = field(default_factory=list)
+    highest_day: int = 0
+    feed_token: str = ""
+    scanner_token: str = ""
+    ops_token: str = ""
+    token_to_caller: dict[str, str] = field(default_factory=dict)
+    used_tokens: set[str] = field(default_factory=set)
+
+    def rebuild_indexes(self) -> None:
+        self.advisories_by_package = {}
+        for adv_id, adv in self.advisories.items():
+            self.advisories_by_package.setdefault((adv.ecosystem, adv.package), []).append(adv_id)
+        self.releases_by_package = {}
+        for ecosystem, package, version in self.releases.keys():
+            self.releases_by_package.setdefault((ecosystem, package), []).append(version)
+        for (ecosystem, _), versions in self.releases_by_package.items():
+            versions.sort(key=cmp_to_key(lambda a, b: version_compare(a, b, ecosystem)))
+        self.token_to_caller = {}
+        if self.feed_token:
+            self.token_to_caller[self.feed_token] = "feed"
+        if self.scanner_token:
+            self.token_to_caller[self.scanner_token] = "scanner"
+        if self.ops_token:
+            self.token_to_caller[self.ops_token] = "ops"
+        for team_id, team in self.teams.items():
+            self.token_to_caller[team.token] = team_id
+
+    def get_release(self, ecosystem: str, package: str, version: str) -> Optional[Release]:
+        versions = self.releases_by_package.get((ecosystem, package), [])
+        low, high = 0, len(versions)
+        while low < high:
+            middle = (low + high) // 2
+            if version_compare(versions[middle], version, ecosystem) < 0:
+                low = middle + 1
+            else:
+                high = middle
+        if low < len(versions) and version_compare(versions[low], version, ecosystem) == 0:
+            return self.releases[(ecosystem, package, versions[low])]
+        return None
+
+    def to_export_dict(self) -> dict[str, Any]:
+        payload = {
+            "format": EXPORT_FORMAT,
+            "highest_day": self.highest_day,
+            "feed_token": self.feed_token,
+            "scanner_token": self.scanner_token,
+            "ops_token": self.ops_token,
+            "used_tokens": sorted(self.used_tokens),
+            "teams": [
+                {"team_id": t.team_id, "token": t.token}
+                for t in sorted(self.teams.values(), key=lambda x: x.team_id)
+            ],
+            "deployments": [
+                {
+                    "deployment_id": d.deployment_id,
+                    "team_id": d.team_id,
+                    "criticality": d.criticality,
+                    "windows": list(d.windows),
+                    "packages": [dict(p) for p in d.packages],
+                    "last_scan_day": d.last_scan_day,
+                }
+                for d in sorted(self.deployments.values(), key=lambda x: x.deployment_id)
+            ],
+            "releases": [
+                {
+                    "ecosystem": self.releases[(ecosystem, package, version)].ecosystem,
+                    "package": self.releases[(ecosystem, package, version)].package,
+                    "version": version,
+                    "day": self.releases[(ecosystem, package, version)].day,
+                }
+                for ecosystem, package in sorted(self.releases_by_package)
+                for version in self.releases_by_package[(ecosystem, package)]
+            ],
+            "advisories": [
+                {
+                    "advisory_id": a.advisory_id,
+                    "ecosystem": a.ecosystem,
+                    "package": a.package,
+                    "ranges": [dict(r) for r in a.ranges],
+                    "severity": a.severity,
+                    "likelihood": a.likelihood,
+                    "published_day": a.published_day,
+                    "exploited_day": a.exploited_day,
+                }
+                for a in sorted(self.advisories.values(), key=lambda x: x.advisory_id)
+            ],
+            "open_exposures": [
+                {
+                    "deployment_id": e.deployment_id,
+                    "advisory_id": e.advisory_id,
+                    "ecosystem": e.ecosystem,
+                    "package": e.package,
+                    "version": e.version,
+                    "opened_day": e.opened_day,
+                    "fix_by": e.fix_by,
+                }
+                for e in sorted(self.open_exposures.values(), key=lambda x: (x.deployment_id, x.advisory_id))
+            ],
+            "scans": [
+                {
+                    "deployment_id": s.deployment_id,
+                    "day": s.day,
+                    "packages": [dict(p) for p in s.packages],
+                }
+                for s in self.scans
+            ],
+            "changes": [
+                {
+                    "deployment_id": c.deployment_id,
+                    "day": c.day,
+                    "criticality": c.criticality,
+                    "windows": list(c.windows) if c.windows is not None else None,
+                }
+                for c in self.changes
+            ],
+            "plans": [
+                {
+                    "day": p.day,
+                    "slots": p.slots,
+                    "upgrades": [dict(u) for u in p.upgrades],
+                }
+                for p in sorted(self.plans.values(), key=lambda x: x.day)
+            ],
+            "yanked_releases": [
+                {
+                    "ecosystem": yank.ecosystem,
+                    "package": yank.package,
+                    "version": yank.version,
+                    "day": yank.day,
+                }
+                for yank in sorted(
+                    self.yanked_releases.values(),
+                    key=lambda x: (x.ecosystem, x.package, x.version),
+                )
+            ],
+            "freezes": [
+                {
+                    "deployment_id": freeze.deployment_id,
+                    "from": freeze.from_day,
+                    "until": freeze.until,
+                    "day": freeze.day,
+                }
+                for freeze in self.freezes
+            ],
+            "idempotency_keys": [
+                {
+                    "caller": rec.caller,
+                    "key": rec.key,
+                    "path": rec.path,
+                    "body_hash": rec.body_hash,
+                    "response_status": rec.response_status,
+                    "response_body": rec.response_body,
+                }
+                for rec in sorted(self.idempotency_keys.values(), key=lambda x: (x.caller, x.key))
+            ],
+        }
+        payload["digest"] = _compute_export_digest(payload)
+        return payload
+
+    @classmethod
+    def from_export_dict(cls, data: Any) -> "ServiceState":
+        if not isinstance(data, dict):
+            raise ValueError("import root must be object")
+        if data.get("format") == LEGACY_EXPORT_FORMAT:
+            data = _upgrade_stage1_export(data)
+        if set(data.keys()) != EXPORT_KEYS:
+            raise ValueError("unexpected or missing import keys")
+        if data["format"] != EXPORT_FORMAT:
+            raise ValueError("invalid export format")
+        digest = data["digest"]
+        if not isinstance(digest, str):
+            raise ValueError("invalid export digest")
+        if (
+            len(digest) != 64
+            or not digest.isascii()
+            or any(char not in "0123456789abcdef" for char in digest)
+        ):
+            raise ValueError("invalid export digest")
+        payload_without_digest = {k: v for k, v in data.items() if k != "digest"}
+        expected_digest = _compute_export_digest(payload_without_digest)
+        if not hmac.compare_digest(digest, expected_digest):
+            raise ValueError("export digest mismatch")
+
+        def _is_int(x: Any) -> bool:
+            return isinstance(x, int) and not isinstance(x, bool)
+
+        highest_day = data["highest_day"]
+        if not _is_int(highest_day) or highest_day < 0:
+            raise ValueError("invalid highest_day")
+
+        for tk in ("feed_token", "scanner_token", "ops_token"):
+            val = data[tk]
+            if not isinstance(val, str):
+                raise ValueError("invalid token")
+
+        state = cls()
+        state.highest_day = highest_day
+        state.feed_token = data["feed_token"]
+        state.scanner_token = data["scanner_token"]
+        state.ops_token = data["ops_token"]
+
+        used_tokens = data["used_tokens"]
+        if not isinstance(used_tokens, list) or not all(isinstance(t, str) and len(t) >= 1 for t in used_tokens):
+            raise ValueError("invalid used_tokens")
+        state.used_tokens = set(used_tokens)
+
+        teams_raw = data["teams"]
+        if not isinstance(teams_raw, list):
+            raise ValueError("invalid teams")
+        for item in teams_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {"team_id", "token"}:
+                raise ValueError("invalid team")
+            tid = validate_id(item["team_id"])
+            tok = item["token"]
+            if not isinstance(tok, str) or not tok or tid in state.teams:
+                raise ValueError("invalid team entry")
+            state.teams[tid] = Team(team_id=tid, token=tok)
+
+        active_tokens: list[str] = []
+        for tok in (state.feed_token, state.scanner_token, state.ops_token):
+            if tok:
+                active_tokens.append(tok)
+        for t in state.teams.values():
+            active_tokens.append(t.token)
+        if len(set(active_tokens)) != len(active_tokens):
+            raise ValueError("duplicate active tokens")
+        if any(tok not in state.used_tokens for tok in active_tokens):
+            raise ValueError("active token missing from used_tokens")
+
+        deps_raw = data["deployments"]
+        if not isinstance(deps_raw, list):
+            raise ValueError("invalid deployments")
+        for item in deps_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {
+                "deployment_id",
+                "team_id",
+                "criticality",
+                "windows",
+                "packages",
+                "last_scan_day",
+            }:
+                raise ValueError("invalid deployment")
+            did = validate_id(item["deployment_id"])
+            tid = validate_id(item["team_id"])
+            if tid not in state.teams or did in state.deployments:
+                raise ValueError("invalid deployment refs")
+            crit = item["criticality"]
+            if not _is_int(crit) or not (1 <= crit <= 5):
+                raise ValueError("invalid criticality")
+            wins = item["windows"]
+            if (
+                not isinstance(wins, list)
+                or not wins
+                or not all(_is_int(w) and 0 <= w <= 6 for w in wins)
+                or len(set(wins)) != len(wins)
+            ):
+                raise ValueError("invalid windows")
+            pkgs_raw = item["packages"]
+            if not isinstance(pkgs_raw, list):
+                raise ValueError("invalid packages")
+            pkgs: list[dict[str, str]] = []
+            seen_pkgs: set[tuple[str, str]] = set()
+            for p in pkgs_raw:
+                if not isinstance(p, dict) or set(p.keys()) != {"ecosystem", "package", "version"}:
+                    raise ValueError("invalid deployment package")
+                ecosystem = validate_ecosystem(p["ecosystem"])
+                pname = validate_package_name(p["package"])
+                pver = validate_version(p["version"], ecosystem)
+                package_key = (ecosystem, pname)
+                if package_key in seen_pkgs:
+                    raise ValueError("duplicate package in deployment")
+                seen_pkgs.add(package_key)
+                pkgs.append({"ecosystem": ecosystem, "package": pname, "version": pver})
+            lsd = item["last_scan_day"]
+            if lsd is not None and (not _is_int(lsd) or lsd < 0 or lsd > highest_day):
+                raise ValueError("invalid last_scan_day")
+            state.deployments[did] = Deployment(
+                deployment_id=did,
+                team_id=tid,
+                criticality=crit,
+                windows=sorted(wins),
+                packages=sorted(pkgs, key=lambda x: (x["ecosystem"], x["package"])),
+                last_scan_day=lsd,
+            )
+
+        releases_raw = data["releases"]
+        if not isinstance(releases_raw, list):
+            raise ValueError("invalid releases")
+        for item in releases_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {"ecosystem", "package", "version", "day"}:
+                raise ValueError("invalid release")
+            ecosystem = validate_ecosystem(item["ecosystem"])
+            pkg = validate_package_name(item["package"])
+            ver = validate_version(item["version"], ecosystem)
+            day = item["day"]
+            if not _is_int(day) or day < 0 or day > highest_day:
+                raise ValueError("invalid release day")
+            package_key = (ecosystem, pkg)
+            if any(
+                version_compare(existing, ver, ecosystem) == 0
+                for existing in state.releases_by_package.get(package_key, [])
+            ):
+                raise ValueError("duplicate release")
+            state.releases[(ecosystem, pkg, ver)] = Release(
+                package=pkg, version=ver, day=day, ecosystem=ecosystem
+            )
+            state.releases_by_package.setdefault(package_key, []).append(ver)
+
+        advs_raw = data["advisories"]
+        if not isinstance(advs_raw, list):
+            raise ValueError("invalid advisories")
+        for item in advs_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {
+                "advisory_id",
+                "ecosystem",
+                "package",
+                "ranges",
+                "severity",
+                "likelihood",
+                "published_day",
+                "exploited_day",
+            }:
+                raise ValueError("invalid advisory")
+            aid = validate_id(item["advisory_id"])
+            ecosystem = validate_ecosystem(item["ecosystem"])
+            pkg = validate_package_name(item["package"])
+            if aid in state.advisories:
+                raise ValueError("duplicate advisory")
+            ranges_raw = item["ranges"]
+            if not isinstance(ranges_raw, list) or not (1 <= len(ranges_raw) <= 10):
+                raise ValueError("invalid ranges")
+            ranges: list[dict[str, Optional[str]]] = []
+            for r in ranges_raw:
+                rm = RangeModel.model_validate(r)
+                if rm.introduced is not None:
+                    validate_version(rm.introduced, ecosystem)
+                if rm.fixed is not None:
+                    validate_version(rm.fixed, ecosystem)
+                if (
+                    rm.introduced is not None
+                    and rm.fixed is not None
+                    and version_compare(rm.introduced, rm.fixed, ecosystem) >= 0
+                ):
+                    raise ValueError("invalid advisory range")
+                ranges.append({"introduced": rm.introduced, "fixed": rm.fixed})
+            sev = item["severity"]
+            lik = item["likelihood"]
+            pday = item["published_day"]
+            eday = item["exploited_day"]
+            if not _is_int(sev) or not (0 <= sev <= 100):
+                raise ValueError("invalid severity")
+            if not _is_int(lik) or not (0 <= lik <= 1000):
+                raise ValueError("invalid likelihood")
+            if not _is_int(pday) or pday < 0 or pday > highest_day:
+                raise ValueError("invalid published_day")
+            if eday is not None and (not _is_int(eday) or eday < 0 or eday > highest_day):
+                raise ValueError("invalid exploited_day")
+            state.advisories[aid] = Advisory(
+                advisory_id=aid,
+                package=pkg,
+                ranges=ranges,
+                severity=sev,
+                likelihood=lik,
+                published_day=pday,
+                exploited_day=eday,
+                ecosystem=ecosystem,
+            )
+
+        exps_raw = data["open_exposures"]
+        if not isinstance(exps_raw, list):
+            raise ValueError("invalid open_exposures")
+        for item in exps_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {
+                "deployment_id",
+                "advisory_id",
+                "ecosystem",
+                "package",
+                "version",
+                "opened_day",
+                "fix_by",
+            }:
+                raise ValueError("invalid open_exposure")
+            did = validate_id(item["deployment_id"])
+            aid = validate_id(item["advisory_id"])
+            ecosystem = validate_ecosystem(item["ecosystem"])
+            pkg = validate_package_name(item["package"])
+            ver = validate_version(item["version"], ecosystem)
+            oday = item["opened_day"]
+            fby = item["fix_by"]
+            if did not in state.deployments or aid not in state.advisories:
+                raise ValueError("invalid open_exposure refs")
+            if not _is_int(oday) or oday < 0 or oday > highest_day or not _is_int(fby):
+                raise ValueError("invalid open_exposure days")
+            state.open_exposures[(did, aid)] = OpenExposure(
+                deployment_id=did,
+                advisory_id=aid,
+                package=pkg,
+                version=ver,
+                opened_day=oday,
+                fix_by=fby,
+                ecosystem=ecosystem,
+            )
+
+        scans_raw = data["scans"]
+        if not isinstance(scans_raw, list):
+            raise ValueError("invalid scans")
+        for item in scans_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {"deployment_id", "day", "packages"}:
+                raise ValueError("invalid scan")
+            did = validate_id(item["deployment_id"])
+            day = item["day"]
+            if not _is_int(day) or day < 0 or day > highest_day:
+                raise ValueError("invalid scan day")
+            pkgs_raw = item["packages"]
+            if not isinstance(pkgs_raw, list):
+                raise ValueError("invalid scan packages")
+            pkgs = []
+            for p in pkgs_raw:
+                if not isinstance(p, dict) or set(p.keys()) != {"ecosystem", "package", "version"}:
+                    raise ValueError("invalid scan package")
+                ecosystem = validate_ecosystem(p["ecosystem"])
+                pkgs.append(
+                    {
+                        "ecosystem": ecosystem,
+                        "package": validate_package_name(p["package"]),
+                        "version": validate_version(p["version"], ecosystem),
+                    }
+                )
+            state.scans.append(Scan(deployment_id=did, day=day, packages=pkgs))
+
+        changes_raw = data["changes"]
+        if not isinstance(changes_raw, list):
+            raise ValueError("invalid changes")
+        for item in changes_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {"deployment_id", "day", "criticality", "windows"}:
+                raise ValueError("invalid change")
+            did = validate_id(item["deployment_id"])
+            day = item["day"]
+            crit = item["criticality"]
+            wins = item["windows"]
+            if not _is_int(day) or day < 0 or day > highest_day:
+                raise ValueError("invalid change day")
+            if crit is not None and (not _is_int(crit) or not (1 <= crit <= 5)):
+                raise ValueError("invalid change criticality")
+            if wins is not None and (
+                not isinstance(wins, list)
+                or not wins
+                or not all(_is_int(w) and 0 <= w <= 6 for w in wins)
+                or len(set(wins)) != len(wins)
+            ):
+                raise ValueError("invalid change windows")
+            state.changes.append(Change(deployment_id=did, day=day, criticality=crit, windows=wins))
+
+        plans_raw = data["plans"]
+        if not isinstance(plans_raw, list):
+            raise ValueError("invalid plans")
+        for item in plans_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {"day", "slots", "upgrades"}:
+                raise ValueError("invalid plan")
+            day = item["day"]
+            slots = item["slots"]
+            if not _is_int(day) or day < 0 or day > highest_day:
+                raise ValueError("invalid plan day")
+            if not _is_int(slots) or not (0 <= slots <= 1000):
+                raise ValueError("invalid plan slots")
+            upgrades_raw = item["upgrades"]
+            if not isinstance(upgrades_raw, list):
+                raise ValueError("invalid plan upgrades")
+            upgrades: list[dict[str, str]] = []
+            for u in upgrades_raw:
+                if not isinstance(u, dict) or set(u.keys()) != {
+                    "deployment_id", "ecosystem", "package", "version"
+                }:
+                    raise ValueError("invalid upgrade")
+                ecosystem = validate_ecosystem(u["ecosystem"])
+                upgrades.append(
+                    {
+                        "deployment_id": validate_id(u["deployment_id"]),
+                        "ecosystem": ecosystem,
+                        "package": validate_package_name(u["package"]),
+                        "version": validate_version(u["version"], ecosystem),
+                    }
+                )
+            state.plans[day] = Plan(day=day, slots=slots, upgrades=upgrades)
+
+        state.rebuild_indexes()
+
+        yanks_raw = data["yanked_releases"]
+        if not isinstance(yanks_raw, list):
+            raise ValueError("invalid yanked_releases")
+        for item in yanks_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {
+                "ecosystem", "package", "version", "day"
+            }:
+                raise ValueError("invalid yanked release")
+            ecosystem = validate_ecosystem(item["ecosystem"])
+            package = validate_package_name(item["package"])
+            version = validate_version(item["version"], ecosystem)
+            day = item["day"]
+            release = state.get_release(ecosystem, package, version)
+            if (
+                release is None
+                or release.version != version
+                or not _is_int(day)
+                or day < 0
+                or day > highest_day
+            ):
+                raise ValueError("invalid yanked release")
+            key = (ecosystem, package, release.version)
+            if key in state.yanked_releases:
+                raise ValueError("duplicate yanked release")
+            state.yanked_releases[key] = Yank(
+                ecosystem=ecosystem, package=package, version=release.version, day=day
+            )
+
+        freezes_raw = data["freezes"]
+        if not isinstance(freezes_raw, list):
+            raise ValueError("invalid freezes")
+        for item in freezes_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {
+                "deployment_id", "from", "until", "day"
+            }:
+                raise ValueError("invalid freeze")
+            deployment_id = validate_id(item["deployment_id"])
+            from_day, until, day = item["from"], item["until"], item["day"]
+            if (
+                deployment_id not in state.deployments
+                or not all(_is_int(value) for value in (from_day, until, day))
+                or day < 0
+                or day > highest_day
+                or from_day < day
+                or until < from_day
+            ):
+                raise ValueError("invalid freeze")
+            state.freezes.append(
+                Freeze(deployment_id=deployment_id, from_day=from_day, until=until, day=day)
+            )
+
+        idem_raw = data["idempotency_keys"]
+        if not isinstance(idem_raw, list):
+            raise ValueError("invalid idempotency_keys")
+        for item in idem_raw:
+            if not isinstance(item, dict) or set(item.keys()) != {
+                "caller",
+                "key",
+                "path",
+                "body_hash",
+                "response_status",
+                "response_body",
+            }:
+                raise ValueError("invalid idempotency record")
+            caller = item["caller"]
+            key = validate_idempotency_key(item["key"])
+            path = item["path"]
+            bhash = item["body_hash"]
+            rstatus = item["response_status"]
+            rbody = item["response_body"]
+            if (
+                not isinstance(caller, str)
+                or not caller
+                or not isinstance(path, str)
+                or not isinstance(bhash, str)
+                or not _is_int(rstatus)
+                or not isinstance(rbody, dict)
+            ):
+                raise ValueError("invalid idempotency fields")
+            state.idempotency_keys[(caller, key)] = IdempotencyRecord(
+                key=key,
+                caller=caller,
+                path=path,
+                body_hash=bhash,
+                response_status=rstatus,
+                response_body=rbody,
+            )
+
+        state.rebuild_indexes()
+
+        # Cross-entity semantic consistency checks
+        for dep in state.deployments.values():
+            if dep.last_scan_day is None and dep.packages:
+                raise ValueError("unscanned deployment cannot have packages")
+            for p in dep.packages:
+                rel = state.get_release(p["ecosystem"], p["package"], p["version"])
+                if rel is None or (dep.last_scan_day is not None and rel.day > dep.last_scan_day):
+                    raise ValueError("deployment runs unreleased package version")
+
+        for adv in state.advisories.values():
+            if adv.exploited_day is not None and adv.exploited_day < adv.published_day:
+                raise ValueError("exploited_day precedes published_day")
+
+        expected_exposures: dict[tuple[str, str], tuple[str, str, str]] = {}
+        for dep in state.deployments.values():
+            for p in dep.packages:
+                package_key = (p["ecosystem"], p["package"])
+                for aid in state.advisories_by_package.get(package_key, []):
+                    adv = state.advisories[aid]
+                    if version_in_any_range(p["version"], adv.ranges, adv.ecosystem):
+                        expected_exposures[(dep.deployment_id, aid)] = (
+                            p["ecosystem"], p["package"], p["version"]
+                        )
+
+        if set(state.open_exposures.keys()) != set(expected_exposures.keys()):
+            raise ValueError("open_exposures inconsistent with deployments and advisories")
+
+        for (did, aid), exp in state.open_exposures.items():
+            expected_ecosystem, expected_pkg, expected_ver = expected_exposures[(did, aid)]
+            adv = state.advisories[aid]
+            dep = state.deployments[did]
+            if (
+                exp.ecosystem != expected_ecosystem
+                or exp.package != expected_pkg
+                or exp.version != expected_ver
+                or adv.ecosystem != exp.ecosystem
+            ):
+                raise ValueError("open_exposure package/version mismatch")
+            if exp.fix_by != compute_fix_by(exp.opened_day, adv.severity):
+                raise ValueError("open_exposure fix_by mismatch")
+            if exp.opened_day < adv.published_day or dep.last_scan_day is None:
+                raise ValueError("open_exposure opened_day inconsistent")
+
+        for s in state.scans:
+            if s.deployment_id not in state.deployments:
+                raise ValueError("scan references unknown deployment")
+            seen_scan_pkgs: set[tuple[str, str]] = set()
+            for p in s.packages:
+                package_key = (p["ecosystem"], p["package"])
+                if package_key in seen_scan_pkgs:
+                    raise ValueError("duplicate package in scan")
+                seen_scan_pkgs.add(package_key)
+                rel = state.get_release(p["ecosystem"], p["package"], p["version"])
+                if rel is None or rel.day > s.day:
+                    raise ValueError("scan references unreleased package version")
+
+        for c in state.changes:
+            if c.deployment_id not in state.deployments or (c.criticality is None and c.windows is None):
+                raise ValueError("invalid change record")
+
+        for plan in state.plans.values():
+            slot_keys: set[tuple[str, ...]] = set()
+            if not plan.upgrades:
+                slot_count = 0
+            else:
+                slot_count = 0
+            seen_upgs: set[tuple[str, str, str]] = set()
+            for u in plan.upgrades:
+                if u["deployment_id"] not in state.deployments:
+                    raise ValueError("plan references unknown deployment")
+                package_key = (u["deployment_id"], u["ecosystem"], u["package"])
+                if package_key in seen_upgs:
+                    raise ValueError("duplicate deployment/package in plan")
+                seen_upgs.add(package_key)
+                rel = state.get_release(u["ecosystem"], u["package"], u["version"])
+                if rel is None or rel.day > plan.day or rel.version != u["version"]:
+                    raise ValueError("plan references unreleased package version")
+                if u["ecosystem"] == "plain":
+                    slot_keys.add(("plain", u["deployment_id"], u["package"]))
+                else:
+                    slot_keys.add((u["ecosystem"], u["package"], u["version"]))
+            slot_count = len(slot_keys)
+            if slot_count > plan.slots:
+                raise ValueError("plan exceeds slots")
+
+        return state
+
+
+class Storage:
+    """Thread-safe, crash-safe SQLite-backed storage for the Exposure service."""
+
+    def __init__(self, db_path: Optional[str] = None):
+        self._db_path = db_path or default_db_path()
+        Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = RLock()
+        self._query_cache: Optional[dict[str, Any]] = None
+        self._conn = sqlite3.connect(
+            self._db_path,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=FULL;")
+        self._conn.execute("PRAGMA busy_timeout=5000;")
+        self._init_schema()
+        self._state = self._load_from_db()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS used_tokens (
+                token TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS teams (
+                team_id TEXT PRIMARY KEY,
+                token TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deployments (
+                deployment_id TEXT PRIMARY KEY,
+                team_id TEXT NOT NULL,
+                criticality INTEGER NOT NULL,
+                windows_json TEXT NOT NULL,
+                packages_json TEXT NOT NULL,
+                last_scan_day INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS releases (
+                ecosystem TEXT NOT NULL,
+                package TEXT NOT NULL,
+                version TEXT NOT NULL,
+                day INTEGER NOT NULL,
+                PRIMARY KEY (ecosystem, package, version)
+            );
+            CREATE TABLE IF NOT EXISTS advisories (
+                advisory_id TEXT PRIMARY KEY,
+                ecosystem TEXT NOT NULL,
+                package TEXT NOT NULL,
+                ranges_json TEXT NOT NULL,
+                severity INTEGER NOT NULL,
+                likelihood INTEGER NOT NULL,
+                published_day INTEGER NOT NULL,
+                exploited_day INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS open_exposures (
+                deployment_id TEXT NOT NULL,
+                advisory_id TEXT NOT NULL,
+                ecosystem TEXT NOT NULL,
+                package TEXT NOT NULL,
+                version TEXT NOT NULL,
+                opened_day INTEGER NOT NULL,
+                fix_by INTEGER NOT NULL,
+                PRIMARY KEY (deployment_id, advisory_id)
+            );
+            CREATE TABLE IF NOT EXISTS scans (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                deployment_id TEXT NOT NULL,
+                day INTEGER NOT NULL,
+                packages_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS changes (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                deployment_id TEXT NOT NULL,
+                day INTEGER NOT NULL,
+                criticality INTEGER,
+                windows_json TEXT
+            );
+            CREATE TABLE IF NOT EXISTS plans (
+                day INTEGER PRIMARY KEY,
+                slots INTEGER NOT NULL,
+                upgrades_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS yanked_releases (
+                ecosystem TEXT NOT NULL,
+                package TEXT NOT NULL,
+                version TEXT NOT NULL,
+                day INTEGER NOT NULL,
+                PRIMARY KEY (ecosystem, package, version)
+            );
+            CREATE TABLE IF NOT EXISTS freezes (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                deployment_id TEXT NOT NULL,
+                from_day INTEGER NOT NULL,
+                until_day INTEGER NOT NULL,
+                day INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                caller TEXT NOT NULL,
+                key TEXT NOT NULL,
+                path TEXT NOT NULL,
+                body_hash TEXT NOT NULL,
+                response_status INTEGER NOT NULL,
+                response_body_json TEXT NOT NULL,
+                PRIMARY KEY (caller, key)
+            );
+            """
+        )
+
+    def _load_from_db(self) -> ServiceState:
+        state = ServiceState()
+        cur = self._conn.cursor()
+
+        meta = {row[0]: row[1] for row in cur.execute("SELECT key, value FROM meta")}
+        state.highest_day = int(meta.get("highest_day", "0"))
+        state.feed_token = meta.get("feed_token", "")
+        state.scanner_token = meta.get("scanner_token", "")
+        state.ops_token = meta.get("ops_token", "")
+
+        for (tok,) in cur.execute("SELECT token FROM used_tokens"):
+            state.used_tokens.add(tok)
+
+        for tid, tok in cur.execute("SELECT team_id, token FROM teams"):
+            state.teams[tid] = Team(team_id=tid, token=tok)
+
+        for did, tid, crit, wins_json, pkgs_json, lsd in cur.execute(
+            "SELECT deployment_id, team_id, criticality, windows_json, packages_json, last_scan_day FROM deployments"
+        ):
+            state.deployments[did] = Deployment(
+                deployment_id=did,
+                team_id=tid,
+                criticality=crit,
+                windows=json.loads(wins_json),
+                packages=json.loads(pkgs_json),
+                last_scan_day=lsd,
+            )
+
+        for ecosystem, pkg, ver, day in cur.execute(
+            "SELECT ecosystem, package, version, day FROM releases"
+        ):
+            state.releases[(ecosystem, pkg, ver)] = Release(
+                package=pkg, version=ver, day=day, ecosystem=ecosystem
+            )
+
+        for aid, ecosystem, pkg, r_json, sev, lik, pday, eday in cur.execute(
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories"
+        ):
+            state.advisories[aid] = Advisory(
+                advisory_id=aid,
+                package=pkg,
+                ranges=json.loads(r_json),
+                severity=sev,
+                likelihood=lik,
+                published_day=pday,
+                exploited_day=eday,
+                ecosystem=ecosystem,
+            )
+
+        for did, aid, ecosystem, pkg, ver, oday, fby in cur.execute(
+            "SELECT deployment_id, advisory_id, ecosystem, package, version, opened_day, fix_by FROM open_exposures"
+        ):
+            state.open_exposures[(did, aid)] = OpenExposure(
+                deployment_id=did,
+                advisory_id=aid,
+                package=pkg,
+                version=ver,
+                opened_day=oday,
+                fix_by=fby,
+                ecosystem=ecosystem,
+            )
+
+        for did, day, pkgs_json in cur.execute(
+            "SELECT deployment_id, day, packages_json FROM scans ORDER BY seq ASC"
+        ):
+            state.scans.append(Scan(deployment_id=did, day=day, packages=json.loads(pkgs_json)))
+
+        for did, day, crit, wins_json in cur.execute(
+            "SELECT deployment_id, day, criticality, windows_json FROM changes ORDER BY seq ASC"
+        ):
+            state.changes.append(
+                Change(
+                    deployment_id=did,
+                    day=day,
+                    criticality=crit,
+                    windows=json.loads(wins_json) if wins_json is not None else None,
+                )
+            )
+
+        for day, slots, upg_json in cur.execute("SELECT day, slots, upgrades_json FROM plans"):
+            state.plans[day] = Plan(day=day, slots=slots, upgrades=json.loads(upg_json))
+
+        for ecosystem, package, version, day in cur.execute(
+            "SELECT ecosystem, package, version, day FROM yanked_releases"
+        ):
+            key = (ecosystem, package, version)
+            state.yanked_releases[key] = Yank(
+                ecosystem=ecosystem, package=package, version=version, day=day
+            )
+
+        for deployment_id, from_day, until, day in cur.execute(
+            "SELECT deployment_id, from_day, until_day, day FROM freezes ORDER BY seq ASC"
+        ):
+            state.freezes.append(
+                Freeze(deployment_id=deployment_id, from_day=from_day, until=until, day=day)
+            )
+
+        for caller, key, path, bhash, status_code, rbody_json in cur.execute(
+            "SELECT caller, key, path, body_hash, response_status, response_body_json FROM idempotency_keys"
+        ):
+            state.idempotency_keys[(caller, key)] = IdempotencyRecord(
+                key=key,
+                caller=caller,
+                path=path,
+                body_hash=bhash,
+                response_status=status_code,
+                response_body=json.loads(rbody_json),
+            )
+
+        state.rebuild_indexes()
+
+        # Cross-entity semantic consistency checks
+        for dep in state.deployments.values():
+            if dep.last_scan_day is None and dep.packages:
+                raise ValueError("unscanned deployment cannot have packages")
+            for p in dep.packages:
+                rel = state.get_release(p["ecosystem"], p["package"], p["version"])
+                if rel is None or (dep.last_scan_day is not None and rel.day > dep.last_scan_day):
+                    raise ValueError("deployment runs unreleased package version")
+
+        for adv in state.advisories.values():
+            if adv.exploited_day is not None and adv.exploited_day < adv.published_day:
+                raise ValueError("exploited_day precedes published_day")
+
+        expected_exposures: dict[tuple[str, str], tuple[str, str, str]] = {}
+        for dep in state.deployments.values():
+            for p in dep.packages:
+                for aid in state.advisories_by_package.get(
+                    (p["ecosystem"], p["package"]), []
+                ):
+                    adv = state.advisories[aid]
+                    if version_in_any_range(p["version"], adv.ranges, adv.ecosystem):
+                        expected_exposures[(dep.deployment_id, aid)] = (
+                            p["ecosystem"], p["package"], p["version"]
+                        )
+
+        if set(state.open_exposures.keys()) != set(expected_exposures.keys()):
+            raise ValueError("open_exposures inconsistent with deployments and advisories")
+
+        for (did, aid), exp in state.open_exposures.items():
+            expected_ecosystem, expected_pkg, expected_ver = expected_exposures[(did, aid)]
+            adv = state.advisories[aid]
+            dep = state.deployments[did]
+            if (
+                exp.ecosystem != expected_ecosystem
+                or adv.ecosystem != exp.ecosystem
+                or exp.package != expected_pkg
+                or exp.version != expected_ver
+            ):
+                raise ValueError("open_exposure package/version mismatch")
+            if exp.fix_by != compute_fix_by(exp.opened_day, adv.severity):
+                raise ValueError("open_exposure fix_by mismatch")
+            if exp.opened_day < adv.published_day or dep.last_scan_day is None:
+                raise ValueError("open_exposure opened_day inconsistent")
+
+        for s in state.scans:
+            if s.deployment_id not in state.deployments:
+                raise ValueError("scan references unknown deployment")
+            seen_scan_pkgs: set[tuple[str, str]] = set()
+            for p in s.packages:
+                package_key = (p["ecosystem"], p["package"])
+                if package_key in seen_scan_pkgs:
+                    raise ValueError("duplicate package in scan")
+                seen_scan_pkgs.add(package_key)
+                rel = state.get_release(p["ecosystem"], p["package"], p["version"])
+                if rel is None or rel.day > s.day:
+                    raise ValueError("scan references unreleased package version")
+
+        for c in state.changes:
+            if c.deployment_id not in state.deployments or (c.criticality is None and c.windows is None):
+                raise ValueError("invalid change record")
+
+        for key, yank in state.yanked_releases.items():
+            release = state.get_release(yank.ecosystem, yank.package, yank.version)
+            if (
+                key != (yank.ecosystem, yank.package, yank.version)
+                or release is None
+                or release.version != yank.version
+                or yank.day < 0
+                or yank.day > state.highest_day
+            ):
+                raise ValueError("invalid yanked release")
+
+        for freeze in state.freezes:
+            if (
+                freeze.deployment_id not in state.deployments
+                or freeze.day < 0
+                or freeze.day > state.highest_day
+                or freeze.from_day < freeze.day
+                or freeze.until < freeze.from_day
+            ):
+                raise ValueError("invalid freeze")
+
+        for plan in state.plans.values():
+            seen_upgs: set[tuple[str, str, str]] = set()
+            slot_keys: set[tuple[str, ...]] = set()
+            for u in plan.upgrades:
+                if u["deployment_id"] not in state.deployments:
+                    raise ValueError("plan references unknown deployment")
+                package_key = (u["deployment_id"], u["ecosystem"], u["package"])
+                if package_key in seen_upgs:
+                    raise ValueError("duplicate deployment/package in plan")
+                seen_upgs.add(package_key)
+                rel = state.get_release(u["ecosystem"], u["package"], u["version"])
+                if rel is None or rel.day > plan.day or rel.version != u["version"]:
+                    raise ValueError("plan references unreleased package version")
+                if u["ecosystem"] == "plain":
+                    slot_keys.add(("plain", u["deployment_id"], u["package"]))
+                else:
+                    slot_keys.add((u["ecosystem"], u["package"], u["version"]))
+            if len(slot_keys) > plan.slots:
+                raise ValueError("plan exceeds slots")
+
+        return state
+
+    def _write_full_state_tx(self, state: ServiceState) -> None:
+        """Replace all database contents inside an active transaction."""
+        cur = self._conn.cursor()
+        for tbl in (
+            "meta",
+            "used_tokens",
+            "teams",
+            "deployments",
+            "releases",
+            "advisories",
+            "open_exposures",
+            "scans",
+            "changes",
+            "plans",
+            "yanked_releases",
+            "freezes",
+            "idempotency_keys",
+        ):
+            cur.execute(f"DELETE FROM {tbl}")
+
+        cur.executemany(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            [
+                ("highest_day", str(state.highest_day)),
+                ("feed_token", state.feed_token),
+                ("scanner_token", state.scanner_token),
+                ("ops_token", state.ops_token),
+            ],
+        )
+        cur.executemany(
+            "INSERT INTO used_tokens (token) VALUES (?)",
+            [(t,) for t in state.used_tokens],
+        )
+        cur.executemany(
+            "INSERT INTO teams (team_id, token) VALUES (?, ?)",
+            [(t.team_id, t.token) for t in state.teams.values()],
+        )
+        cur.executemany(
+            "INSERT INTO deployments (deployment_id, team_id, criticality, windows_json, packages_json, last_scan_day) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    d.deployment_id,
+                    d.team_id,
+                    d.criticality,
+                    json.dumps(d.windows),
+                    json.dumps(d.packages),
+                    d.last_scan_day,
+                )
+                for d in state.deployments.values()
+            ],
+        )
+        cur.executemany(
+            "INSERT INTO releases (ecosystem, package, version, day) VALUES (?, ?, ?, ?)",
+            [(r.ecosystem, r.package, r.version, r.day) for r in state.releases.values()],
+        )
+        cur.executemany(
+            "INSERT INTO advisories (advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    a.advisory_id,
+                    a.ecosystem,
+                    a.package,
+                    json.dumps(a.ranges),
+                    a.severity,
+                    a.likelihood,
+                    a.published_day,
+                    a.exploited_day,
+                )
+                for a in state.advisories.values()
+            ],
+        )
+        cur.executemany(
+            "INSERT INTO open_exposures (deployment_id, advisory_id, ecosystem, package, version, opened_day, fix_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.version, e.opened_day, e.fix_by)
+                for e in state.open_exposures.values()
+            ],
+        )
+        cur.executemany(
+            "INSERT INTO scans (deployment_id, day, packages_json) VALUES (?, ?, ?)",
+            [(s.deployment_id, s.day, json.dumps(s.packages)) for s in state.scans],
+        )
+        cur.executemany(
+            "INSERT INTO changes (deployment_id, day, criticality, windows_json) VALUES (?, ?, ?, ?)",
+            [
+                (
+                    c.deployment_id,
+                    c.day,
+                    c.criticality,
+                    json.dumps(c.windows) if c.windows is not None else None,
+                )
+                for c in state.changes
+            ],
+        )
+        cur.executemany(
+            "INSERT INTO plans (day, slots, upgrades_json) VALUES (?, ?, ?)",
+            [(p.day, p.slots, json.dumps(p.upgrades)) for p in state.plans.values()],
+        )
+        cur.executemany(
+            "INSERT INTO yanked_releases (ecosystem, package, version, day) VALUES (?, ?, ?, ?)",
+            [
+                (y.ecosystem, y.package, y.version, y.day)
+                for y in state.yanked_releases.values()
+            ],
+        )
+        cur.executemany(
+            "INSERT INTO freezes (deployment_id, from_day, until_day, day) VALUES (?, ?, ?, ?)",
+            [
+                (f.deployment_id, f.from_day, f.until, f.day)
+                for f in state.freezes
+            ],
+        )
+        cur.executemany(
+            "INSERT INTO idempotency_keys (caller, key, path, body_hash, response_status, response_body_json) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    r.caller,
+                    r.key,
+                    r.path,
+                    r.body_hash,
+                    r.response_status,
+                    json.dumps(r.response_body),
+                )
+                for r in state.idempotency_keys.values()
+            ],
+        )
+
+    def _begin(self) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+
+    def _commit(self) -> None:
+        self._conn.execute("COMMIT")
+        self._query_cache = None
+
+    def _rollback(self) -> None:
+        try:
+            self._conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+
+    @staticmethod
+    def _hash_body(body: dict[str, Any]) -> str:
+        return hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def _save_idempotency_tx(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body_hash: str,
+        status_code: int,
+        response_body: dict[str, Any],
+    ) -> IdempotencyRecord:
+        rec = IdempotencyRecord(
+            key=key,
+            caller=caller,
+            path=path,
+            body_hash=body_hash,
+            response_status=status_code,
+            response_body=response_body,
+        )
+        self._conn.execute(
+            "INSERT OR REPLACE INTO idempotency_keys (caller, key, path, body_hash, response_status, response_body_json) VALUES (?, ?, ?, ?, ?, ?)",
+            (caller, key, path, body_hash, status_code, json.dumps(response_body)),
+        )
+        return rec
+
+    def _set_highest_day_tx(self, day: int) -> int:
+        new_highest = max(self._state.highest_day, day)
+        if new_highest != self._state.highest_day:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
+                (str(new_highest),),
+            )
+        return new_highest
+
+    # --- Read helpers ---
+
+    def get_caller(self, token: str) -> Optional[str]:
+        with self._lock:
+            return self._state.token_to_caller.get(token)
+
+    def get_highest_day(self) -> int:
+        with self._lock:
+            return self._state.highest_day
+
+    def get_advisory(self, advisory_id: str) -> Optional[Advisory]:
+        with self._lock:
+            return self._state.advisories.get(advisory_id)
+
+    def get_deployment(self, deployment_id: str) -> Optional[Deployment]:
+        with self._lock:
+            return self._state.deployments.get(deployment_id)
+
+    def _check_idempotency_locked(
+        self, caller: str, key: str, path: str, body_hash: str
+    ) -> Optional[tuple[int, dict[str, Any]]]:
+        rec = self._state.idempotency_keys.get((caller, key))
+        if rec is None:
+            return None
+        if rec.path != path or rec.body_hash != body_hash:
+            raise ValueError("idempotency_key_reuse")
+        return (rec.response_status, rec.response_body)
+
+    def _record_refusal_locked(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body_hash: str,
+        status_code: int,
+        code: str,
+        message: str,
+    ) -> tuple[int, dict[str, Any]]:
+        body = {"error": {"code": code, "message": message}}
+        self._begin()
+        try:
+            rec = self._save_idempotency_tx(caller, key, path, body_hash, status_code, body)
+            self._commit()
+        except Exception:
+            self._rollback()
+            raise
+        self._state.idempotency_keys[(caller, key)] = rec
+        return (status_code, body)
+
+    # --- Atomic Operations (idempotency + stale_time + state + persistence) ---
+
+    def op_rotate_token(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        day: int,
+        new_token: str,
+        team_id: Optional[str],
+        role: Optional[str],
+    ) -> tuple[int, dict[str, Any]]:
+        body_hash = self._hash_body(body)
+        with self._lock:
+            repeat = self._check_idempotency_locked(caller, key, path, body_hash)
+            if repeat is not None:
+                return repeat
+
+            if day < self._state.highest_day:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "stale_time", "day is lower than highest accepted day"
+                )
+
+            if team_id is not None and team_id not in self._state.teams:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 404, "not_found", "team not found"
+                )
+
+            if new_token in self._state.used_tokens:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "token_taken", "token already held or previously held"
+                )
+
+            if team_id is not None:
+                resp_body = {"token": {"team_id": team_id, "day": day}}
+            else:
+                resp_body = {"token": {"role": role, "day": day}}
+
+            self._begin()
+            try:
+                if team_id is not None:
+                    old_token = self._state.teams[team_id].token
+                    self._conn.execute(
+                        "UPDATE teams SET token = ? WHERE team_id = ?",
+                        (new_token, team_id),
+                    )
+                elif role == "feed":
+                    old_token = self._state.feed_token
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('feed_token', ?)",
+                        (new_token,),
+                    )
+                else:
+                    old_token = self._state.scanner_token
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('scanner_token', ?)",
+                        (new_token,),
+                    )
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO used_tokens (token) VALUES (?)",
+                    (new_token,),
+                )
+                new_highest = self._set_highest_day_tx(day)
+                rec = self._save_idempotency_tx(caller, key, path, body_hash, 200, resp_body)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+            if old_token:
+                self._state.token_to_caller.pop(old_token, None)
+            if team_id is not None:
+                self._state.teams[team_id].token = new_token
+                self._state.token_to_caller[new_token] = team_id
+            elif role == "feed":
+                self._state.feed_token = new_token
+                self._state.token_to_caller[new_token] = "feed"
+            else:
+                self._state.scanner_token = new_token
+                self._state.token_to_caller[new_token] = "scanner"
+            self._state.used_tokens.add(new_token)
+            self._state.highest_day = new_highest
+            self._state.idempotency_keys[(caller, key)] = rec
+            return (200, resp_body)
+
+    def op_create_release(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        package: str,
+        version: str,
+        day: int,
+        ecosystem: str = "plain",
+    ) -> tuple[int, dict[str, Any]]:
+        body_hash = self._hash_body(body)
+        with self._lock:
+            repeat = self._check_idempotency_locked(caller, key, path, body_hash)
+            if repeat is not None:
+                return repeat
+
+            if day < self._state.highest_day:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "stale_time", "day is lower than highest accepted day"
+                )
+
+            if self._state.get_release(ecosystem, package, version) is not None:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "already_released", "package and version already released"
+                )
+
+            resp_body = {
+                "release": {
+                    "ecosystem": ecosystem,
+                    "package": package,
+                    "version": version,
+                    "day": day,
+                }
+            }
+            release = Release(package=package, version=version, day=day, ecosystem=ecosystem)
+
+            self._begin()
+            try:
+                self._conn.execute(
+                    "INSERT INTO releases (ecosystem, package, version, day) VALUES (?, ?, ?, ?)",
+                    (ecosystem, package, version, day),
+                )
+                new_highest = self._set_highest_day_tx(day)
+                rec = self._save_idempotency_tx(caller, key, path, body_hash, 201, resp_body)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+            self._state.releases[(ecosystem, package, version)] = release
+            pkg_list = self._state.releases_by_package.setdefault((ecosystem, package), [])
+            pkg_list.append(version)
+            pkg_list.sort(key=cmp_to_key(lambda a, b: version_compare(a, b, ecosystem)))
+            self._state.highest_day = new_highest
+            self._state.idempotency_keys[(caller, key)] = rec
+            return (201, resp_body)
+
+    def op_create_yank(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        ecosystem: str,
+        package: str,
+        version: str,
+        day: int,
+    ) -> tuple[int, dict[str, Any]]:
+        body_hash = self._hash_body(body)
+        with self._lock:
+            repeat = self._check_idempotency_locked(caller, key, path, body_hash)
+            if repeat is not None:
+                return repeat
+
+            if day < self._state.highest_day:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "stale_time", "day is lower than highest accepted day"
+                )
+
+            release = self._state.get_release(ecosystem, package, version)
+            if release is None:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "unknown_release", "package and version not released"
+                )
+
+            yank_key = (ecosystem, package, release.version)
+            if yank_key in self._state.yanked_releases:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "already_yanked", "release already yanked"
+                )
+
+            yank = Yank(ecosystem=ecosystem, package=package, version=release.version, day=day)
+            resp_body = {
+                "yank": {
+                    "ecosystem": ecosystem,
+                    "package": package,
+                    "version": release.version,
+                    "day": day,
+                }
+            }
+            self._begin()
+            try:
+                self._conn.execute(
+                    "INSERT INTO yanked_releases (ecosystem, package, version, day) VALUES (?, ?, ?, ?)",
+                    (ecosystem, package, release.version, day),
+                )
+                new_highest = self._set_highest_day_tx(day)
+                rec = self._save_idempotency_tx(caller, key, path, body_hash, 200, resp_body)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+            self._state.yanked_releases[yank_key] = yank
+            self._state.highest_day = new_highest
+            self._state.idempotency_keys[(caller, key)] = rec
+            return (200, resp_body)
+
+    def op_create_freeze(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        deployment_id: str,
+        from_day: int,
+        until: int,
+        day: int,
+    ) -> tuple[int, dict[str, Any]]:
+        body_hash = self._hash_body(body)
+        with self._lock:
+            repeat = self._check_idempotency_locked(caller, key, path, body_hash)
+            if repeat is not None:
+                return repeat
+
+            if day < self._state.highest_day:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "stale_time", "day is lower than highest accepted day"
+                )
+
+            deployment = self._state.deployments.get(deployment_id)
+            if deployment is None or (caller != "ops" and deployment.team_id != caller):
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 404, "not_found", "deployment not found"
+                )
+
+            freeze = Freeze(
+                deployment_id=deployment_id, from_day=from_day, until=until, day=day
+            )
+            resp_body = {
+                "freeze": {
+                    "deployment_id": deployment_id,
+                    "from": from_day,
+                    "until": until,
+                    "day": day,
+                }
+            }
+            self._begin()
+            try:
+                self._conn.execute(
+                    "INSERT INTO freezes (deployment_id, from_day, until_day, day) VALUES (?, ?, ?, ?)",
+                    (deployment_id, from_day, until, day),
+                )
+                new_highest = self._set_highest_day_tx(day)
+                rec = self._save_idempotency_tx(caller, key, path, body_hash, 201, resp_body)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+            self._state.freezes.append(freeze)
+            self._state.highest_day = new_highest
+            self._state.idempotency_keys[(caller, key)] = rec
+            return (201, resp_body)
+
+    def op_create_advisory(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        advisory_id: str,
+        package: str,
+        ranges: list[dict[str, Optional[str]]],
+        severity: int,
+        likelihood: int,
+        day: int,
+        ecosystem: str = "plain",
+    ) -> tuple[int, dict[str, Any]]:
+        body_hash = self._hash_body(body)
+        with self._lock:
+            repeat = self._check_idempotency_locked(caller, key, path, body_hash)
+            if repeat is not None:
+                return repeat
+
+            if day < self._state.highest_day:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "stale_time", "day is lower than highest accepted day"
+                )
+
+            if advisory_id in self._state.advisories:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "already_exists", "advisory_id already exists"
+                )
+
+            advisory = Advisory(
+                advisory_id=advisory_id,
+                ecosystem=ecosystem,
+                package=package,
+                ranges=ranges,
+                severity=severity,
+                likelihood=likelihood,
+                published_day=day,
+                exploited_day=None,
+            )
+            new_exposures: list[OpenExposure] = []
+            fix_by = compute_fix_by(day, severity)
+            for dep in self._state.deployments.values():
+                for pkg_info in dep.packages:
+                    if (
+                        pkg_info["ecosystem"] == ecosystem
+                        and pkg_info["package"] == package
+                        and version_in_any_range(pkg_info["version"], ranges, ecosystem)
+                    ):
+                        new_exposures.append(
+                            OpenExposure(
+                                deployment_id=dep.deployment_id,
+                                advisory_id=advisory_id,
+                                package=package,
+                                version=pkg_info["version"],
+                                opened_day=day,
+                                fix_by=fix_by,
+                                ecosystem=ecosystem,
+                            )
+                        )
+                        break
+
+            resp_body = {
+                "advisory": {
+                    "advisory_id": advisory.advisory_id,
+                    "ecosystem": advisory.ecosystem,
+                    "package": advisory.package,
+                    "ranges": advisory.ranges,
+                    "severity": advisory.severity,
+                    "likelihood": advisory.likelihood,
+                    "published_day": advisory.published_day,
+                    "exploited_day": None,
+                }
+            }
+
+            self._begin()
+            try:
+                self._conn.execute(
+                    "INSERT INTO advisories (advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                    (advisory_id, ecosystem, package, json.dumps(ranges), severity, likelihood, day),
+                )
+                if new_exposures:
+                    self._conn.executemany(
+                        "INSERT INTO open_exposures (deployment_id, advisory_id, ecosystem, package, version, opened_day, fix_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            (e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.version, e.opened_day, e.fix_by)
+                            for e in new_exposures
+                        ],
+                    )
+                new_highest = self._set_highest_day_tx(day)
+                rec = self._save_idempotency_tx(caller, key, path, body_hash, 201, resp_body)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+            self._state.advisories[advisory_id] = advisory
+            self._state.advisories_by_package.setdefault((ecosystem, package), []).append(advisory_id)
+            for e in new_exposures:
+                self._state.open_exposures[(e.deployment_id, e.advisory_id)] = e
+            self._state.highest_day = new_highest
+            self._state.idempotency_keys[(caller, key)] = rec
+            return (201, resp_body)
+
+    def op_mark_exploited(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        advisory_id: str,
+        day: int,
+    ) -> tuple[int, dict[str, Any]]:
+        body_hash = self._hash_body(body)
+        with self._lock:
+            repeat = self._check_idempotency_locked(caller, key, path, body_hash)
+            if repeat is not None:
+                return repeat
+
+            if day < self._state.highest_day:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "stale_time", "day is lower than highest accepted day"
+                )
+
+            advisory = self._state.advisories[advisory_id]
+            if advisory.exploited_day is not None:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "already_exploited", "advisory already exploited"
+                )
+
+            resp_body = {
+                "advisory": {
+                    "advisory_id": advisory.advisory_id,
+                    "ecosystem": advisory.ecosystem,
+                    "package": advisory.package,
+                    "ranges": advisory.ranges,
+                    "severity": advisory.severity,
+                    "likelihood": advisory.likelihood,
+                    "published_day": advisory.published_day,
+                    "exploited_day": day,
+                }
+            }
+
+            self._begin()
+            try:
+                self._conn.execute(
+                    "UPDATE advisories SET exploited_day = ? WHERE advisory_id = ?",
+                    (day, advisory_id),
+                )
+                new_highest = self._set_highest_day_tx(day)
+                rec = self._save_idempotency_tx(caller, key, path, body_hash, 200, resp_body)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+            advisory.exploited_day = day
+            self._state.highest_day = new_highest
+            self._state.idempotency_keys[(caller, key)] = rec
+            return (200, resp_body)
+
+    def op_report_scan(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        deployment_id: str,
+        day: int,
+        packages: list[dict[str, str]],
+    ) -> tuple[int, dict[str, Any]]:
+        body_hash = self._hash_body(body)
+        with self._lock:
+            repeat = self._check_idempotency_locked(caller, key, path, body_hash)
+            if repeat is not None:
+                return repeat
+
+            if day < self._state.highest_day:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "stale_time", "day is lower than highest accepted day"
+                )
+
+            for pkg in packages:
+                if self._state.get_release(
+                    pkg["ecosystem"], pkg["package"], pkg["version"]
+                ) is None:
+                    return self._record_refusal_locked(
+                        caller, key, path, body_hash, 409, "unknown_release", "package and version not released"
+                    )
+
+            deployment = self._state.deployments[deployment_id]
+            sorted_packages = sorted(
+                [dict(p) for p in packages], key=lambda x: (x["ecosystem"], x["package"])
+            )
+
+            # Compute exposure updates for this deployment:
+            # Close exposures no longer holding; keep opened_day/fix_by for continuing ones;
+            # open new exposures when rule 2 starts holding.
+            existing_keys = [
+                k for k in self._state.open_exposures.keys() if k[0] == deployment_id
+            ]
+            to_delete: list[tuple[str, str]] = []
+            to_upsert: list[OpenExposure] = []
+
+            pkg_version_map = {
+                (p["ecosystem"], p["package"]): p["version"] for p in sorted_packages
+            }
+            still_open: set[tuple[str, str]] = set()
+
+            for (ecosystem, pkg_name), ver in pkg_version_map.items():
+                for aid in self._state.advisories_by_package.get((ecosystem, pkg_name), []):
+                    adv = self._state.advisories[aid]
+                    if version_in_any_range(ver, adv.ranges, ecosystem):
+                        exp_key = (deployment_id, aid)
+                        still_open.add(exp_key)
+                        prev = self._state.open_exposures.get(exp_key)
+                        if prev is not None:
+                            if prev.version != ver:
+                                to_upsert.append(
+                                    OpenExposure(
+                                        deployment_id=deployment_id,
+                                        advisory_id=aid,
+                                        package=pkg_name,
+                                        version=ver,
+                                        opened_day=prev.opened_day,
+                                        fix_by=prev.fix_by,
+                                        ecosystem=ecosystem,
+                                    )
+                                )
+                        else:
+                            to_upsert.append(
+                                OpenExposure(
+                                    deployment_id=deployment_id,
+                                    advisory_id=aid,
+                                    package=pkg_name,
+                                    version=ver,
+                                    opened_day=day,
+                                    fix_by=compute_fix_by(day, adv.severity),
+                                    ecosystem=ecosystem,
+                                )
+                            )
+
+            for exp_key in existing_keys:
+                if exp_key not in still_open:
+                    to_delete.append(exp_key)
+
+            resp_body = {
+                "deployment": {
+                    "deployment_id": deployment.deployment_id,
+                    "team_id": deployment.team_id,
+                    "criticality": deployment.criticality,
+                    "windows": list(deployment.windows),
+                    "packages": sorted_packages,
+                    "last_scan_day": day,
+                }
+            }
+            scan_rec = Scan(deployment_id=deployment_id, day=day, packages=sorted_packages)
+
+            self._begin()
+            try:
+                self._conn.execute(
+                    "UPDATE deployments SET packages_json = ?, last_scan_day = ? WHERE deployment_id = ?",
+                    (json.dumps(sorted_packages), day, deployment_id),
+                )
+                self._conn.execute(
+                    "INSERT INTO scans (deployment_id, day, packages_json) VALUES (?, ?, ?)",
+                    (deployment_id, day, json.dumps(sorted_packages)),
+                )
+                if to_delete:
+                    self._conn.executemany(
+                        "DELETE FROM open_exposures WHERE deployment_id = ? AND advisory_id = ?",
+                        to_delete,
+                    )
+                if to_upsert:
+                    self._conn.executemany(
+                        "INSERT OR REPLACE INTO open_exposures (deployment_id, advisory_id, ecosystem, package, version, opened_day, fix_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            (e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.version, e.opened_day, e.fix_by)
+                            for e in to_upsert
+                        ],
+                    )
+                new_highest = self._set_highest_day_tx(day)
+                rec = self._save_idempotency_tx(caller, key, path, body_hash, 200, resp_body)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+            deployment.packages = sorted_packages
+            deployment.last_scan_day = day
+            self._state.scans.append(scan_rec)
+            for exp_key in to_delete:
+                self._state.open_exposures.pop(exp_key, None)
+            for e in to_upsert:
+                self._state.open_exposures[(e.deployment_id, e.advisory_id)] = e
+            self._state.highest_day = new_highest
+            self._state.idempotency_keys[(caller, key)] = rec
+            return (200, resp_body)
+
+    def op_change_deployment(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        deployment_id: str,
+        day: int,
+        criticality: Optional[int],
+        windows: Optional[list[int]],
+    ) -> tuple[int, dict[str, Any]]:
+        body_hash = self._hash_body(body)
+        with self._lock:
+            repeat = self._check_idempotency_locked(caller, key, path, body_hash)
+            if repeat is not None:
+                return repeat
+
+            if day < self._state.highest_day:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "stale_time", "day is lower than highest accepted day"
+                )
+
+            deployment = self._state.deployments[deployment_id]
+            new_crit = criticality if criticality is not None else deployment.criticality
+            new_wins = sorted(windows) if windows is not None else list(deployment.windows)
+
+            resp_body = {
+                "deployment": {
+                    "deployment_id": deployment.deployment_id,
+                    "team_id": deployment.team_id,
+                    "criticality": new_crit,
+                    "windows": new_wins,
+                    "packages": [dict(p) for p in deployment.packages],
+                    "last_scan_day": deployment.last_scan_day,
+                }
+            }
+            change_rec = Change(
+                deployment_id=deployment_id,
+                day=day,
+                criticality=criticality,
+                windows=sorted(windows) if windows is not None else None,
+            )
+
+            self._begin()
+            try:
+                self._conn.execute(
+                    "UPDATE deployments SET criticality = ?, windows_json = ? WHERE deployment_id = ?",
+                    (new_crit, json.dumps(new_wins), deployment_id),
+                )
+                self._conn.execute(
+                    "INSERT INTO changes (deployment_id, day, criticality, windows_json) VALUES (?, ?, ?, ?)",
+                    (
+                        deployment_id,
+                        day,
+                        criticality,
+                        json.dumps(change_rec.windows) if change_rec.windows is not None else None,
+                    ),
+                )
+                new_highest = self._set_highest_day_tx(day)
+                rec = self._save_idempotency_tx(caller, key, path, body_hash, 200, resp_body)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+            deployment.criticality = new_crit
+            deployment.windows = new_wins
+            self._state.changes.append(change_rec)
+            self._state.highest_day = new_highest
+            self._state.idempotency_keys[(caller, key)] = rec
+            return (200, resp_body)
+
+    def _generate_plan_stage1(self, day: int, slots: int) -> list[dict[str, str]]:
+        if slots == 0 or not self._state.open_exposures:
+            return []
+
+        # Group open exposures on in-window deployments by (deployment_id, package).
+        # Store base_weight (without criticality) so identical (pkg, curr_ver, adv_base_weights)
+        # groups can share the closing-version calculation across deployments.
+        exps_by_dep_pkg: dict[tuple[str, str], list[tuple[Advisory, int]]] = {}
+        curr_ver_by_dep_pkg: dict[tuple[str, str], str] = {}
+        day_mod = day % 7
+        for exp in self._state.open_exposures.values():
+            dep = self._state.deployments[exp.deployment_id]
+            if day_mod not in dep.windows:
+                continue
+            adv = self._state.advisories[exp.advisory_id]
+            exploited = adv.exploited_day is not None and adv.exploited_day <= day
+            overdue = day > exp.fix_by
+            base_weight = adv.severity * (10 if exploited else 1) * (5 if overdue else 1)
+            dp_key = (exp.deployment_id, exp.package)
+            exps_by_dep_pkg.setdefault(dp_key, []).append((adv, base_weight))
+            curr_ver_by_dep_pkg[dp_key] = exp.version
+
+        if not exps_by_dep_pkg:
+            return []
+
+        # Precompute sorted version tuples per referenced package
+        pkg_v_tuples: dict[str, list[tuple[int, int, int]]] = {}
+        pkg_v_strs: dict[str, list[str]] = {}
+        for _, pkg in exps_by_dep_pkg.keys():
+            if pkg not in pkg_v_tuples:
+                entries = self._state.releases_by_package.get(pkg, [])
+                pkg_v_tuples[pkg] = [vt for vt, _ in entries]
+                pkg_v_strs[pkg] = [vs for _, vs in entries]
+
+        # Precompute closed-version index intervals [a, b) per referenced advisory via bisect
+        adv_closed_intervals: dict[str, list[tuple[int, int]]] = {}
+        for (_, pkg), items in exps_by_dep_pkg.items():
+            v_tuples = pkg_v_tuples[pkg]
+            r_len = len(v_tuples)
+            if r_len == 0:
+                continue
+            for adv, _ in items:
+                if adv.advisory_id in adv_closed_intervals:
+                    continue
+                covered: list[tuple[int, int]] = []
+                for rng in adv.ranges:
+                    intro = rng["introduced"]
+                    fixed = rng["fixed"]
+                    lo = bisect_left(v_tuples, parse_version(intro)) if intro is not None else 0
+                    hi = bisect_left(v_tuples, parse_version(fixed)) if fixed is not None else r_len
+                    if lo < hi:
+                        covered.append((lo, hi))
+                covered.sort()
+                merged: list[tuple[int, int]] = []
+                for lo, hi in covered:
+                    if merged and lo <= merged[-1][1]:
+                        if hi > merged[-1][1]:
+                            merged[-1] = (merged[-1][0], hi)
+                    else:
+                        merged.append((lo, hi))
+                intervals: list[tuple[int, int]] = []
+                pos = 0
+                for lo, hi in merged:
+                    if pos < lo:
+                        intervals.append((pos, lo))
+                    pos = hi
+                if pos < r_len:
+                    intervals.append((pos, r_len))
+                adv_closed_intervals[adv.advisory_id] = intervals
+
+        # Memoize best closing upgrade per (pkg, first_newer_idx, sorted (advisory_id, base_weight)...)
+        memo: dict[tuple[Any, ...], Optional[tuple[int, int, str]]] = {}
+        candidates: list[tuple[int, int, str, str, str]] = []
+
+        for (dep_id, pkg), items in exps_by_dep_pkg.items():
+            v_tuples = pkg_v_tuples[pkg]
+            r_len = len(v_tuples)
+            if r_len == 0:
+                continue
+            first_newer_idx = bisect_right(v_tuples, parse_version(curr_ver_by_dep_pkg[(dep_id, pkg)]))
+            if first_newer_idx >= r_len:
+                continue
+
+            items_sorted = sorted(items, key=lambda x: x[0].advisory_id)
+            memo_key = (pkg, first_newer_idx, tuple((adv.advisory_id, bw) for adv, bw in items_sorted))
+            cached = memo.get(memo_key)
+            if cached is None and memo_key not in memo:
+                diff_w = [0] * (r_len + 1)
+                diff_c = [0] * (r_len + 1)
+                for adv, bw in items_sorted:
+                    for a, b in adv_closed_intervals[adv.advisory_id]:
+                        if b <= first_newer_idx:
+                            continue
+                        start = a if a > first_newer_idx else first_newer_idx
+                        diff_w[start] += bw
+                        diff_w[b] -= bw
+                        diff_c[start] += 1
+                        diff_c[b] -= 1
+
+                running_w = 0
+                running_c = 0
+                best_bw = -1
+                best_cnt = 0
+                best_idx = -1
+                for idx in range(first_newer_idx, r_len):
+                    running_w += diff_w[idx]
+                    running_c += diff_c[idx]
+                    if running_c > 0 and (
+                        running_w > best_bw or (running_w == best_bw and running_c > best_cnt)
+                    ):
+                        best_bw = running_w
+                        best_cnt = running_c
+                        best_idx = idx
+                if best_idx >= 0:
+                    cached = (best_bw, best_cnt, pkg_v_strs[pkg][best_idx])
+                memo[memo_key] = cached
+
+            if cached is not None:
+                best_bw, best_cnt, best_ver = cached
+                crit = self._state.deployments[dep_id].criticality
+                candidates.append((best_bw * crit, best_cnt, dep_id, pkg, best_ver))
+
+        candidates.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+        return [
+            {"deployment_id": dep_id, "package": pkg, "version": ver}
+            for _, _, dep_id, pkg, ver in candidates[:slots]
+        ]
+
+    def _generate_plan_locked(self, day: int, slots: int) -> list[dict[str, str]]:
+        ranked: list[tuple[int, str, str, OpenExposure]] = []
+        day_of_week = day % 7
+        for exposure in self._state.open_exposures.values():
+            deployment = self._state.deployments[exposure.deployment_id]
+            if day_of_week not in deployment.windows:
+                continue
+            if any(
+                freeze.deployment_id == deployment.deployment_id
+                and freeze.from_day <= day <= freeze.until
+                for freeze in self._state.freezes
+            ):
+                continue
+            advisory = self._state.advisories[exposure.advisory_id]
+            exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
+            overdue = day > exposure.fix_by
+            weight = compute_weight(deployment.criticality, advisory.severity, exploited, overdue)
+            ranked.append((-weight, deployment.deployment_id, advisory.advisory_id, exposure))
+
+        ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+        upgrades: list[dict[str, str]] = []
+        upgraded_packages: set[tuple[str, str, str]] = set()
+        occupied_slots: set[tuple[str, ...]] = set()
+
+        for _, deployment_id, _, exposure in ranked:
+            package_key = (deployment_id, exposure.ecosystem, exposure.package)
+            if package_key in upgraded_packages:
+                continue
+            advisory = self._state.advisories[exposure.advisory_id]
+            versions = self._state.releases_by_package.get(
+                (exposure.ecosystem, exposure.package), []
+            )
+            chosen: Optional[str] = None
+            chosen_slot: Optional[tuple[str, ...]] = None
+            for version in versions:
+                if version_compare(version, exposure.version, exposure.ecosystem) <= 0:
+                    continue
+                release = self._state.releases[(exposure.ecosystem, exposure.package, version)]
+                if release.day > day:
+                    continue
+                if (exposure.ecosystem, exposure.package, version) in self._state.yanked_releases:
+                    continue
+                if version_in_any_range(version, advisory.ranges, exposure.ecosystem):
+                    continue
+                slot = (
+                    ("plain", deployment_id, exposure.package)
+                    if exposure.ecosystem == "plain"
+                    else (exposure.ecosystem, exposure.package, version)
+                )
+                if slot not in occupied_slots and len(occupied_slots) >= slots:
+                    continue
+                chosen = version
+                chosen_slot = slot
+                break
+
+            if chosen is None or chosen_slot is None:
+                continue
+            upgrades.append(
+                {
+                    "deployment_id": deployment_id,
+                    "ecosystem": exposure.ecosystem,
+                    "package": exposure.package,
+                    "version": chosen,
+                }
+            )
+            occupied_slots.add(chosen_slot)
+            upgraded_packages.add(package_key)
+
+        return upgrades
+
+    def op_create_plan(
+        self,
+        caller: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        day: int,
+        slots: int,
+    ) -> tuple[int, dict[str, Any]]:
+        body_hash = self._hash_body(body)
+        with self._lock:
+            repeat = self._check_idempotency_locked(caller, key, path, body_hash)
+            if repeat is not None:
+                return repeat
+
+            if day < self._state.highest_day:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "stale_time", "day is lower than highest accepted day"
+                )
+
+            if day in self._state.plans:
+                return self._record_refusal_locked(
+                    caller, key, path, body_hash, 409, "already_planned", "plan for this day already exists"
+                )
+
+            upgrades = self._generate_plan_locked(day, slots)
+            plan = Plan(day=day, slots=slots, upgrades=upgrades)
+            resp_body = {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
+
+            self._begin()
+            try:
+                self._conn.execute(
+                    "INSERT INTO plans (day, slots, upgrades_json) VALUES (?, ?, ?)",
+                    (day, slots, json.dumps(upgrades)),
+                )
+                new_highest = self._set_highest_day_tx(day)
+                rec = self._save_idempotency_tx(caller, key, path, body_hash, 201, resp_body)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+            self._state.plans[day] = plan
+            self._state.highest_day = new_highest
+            self._state.idempotency_keys[(caller, key)] = rec
+            return (201, resp_body)
+
+    # --- Queries ---
+
+    def get_exposures(
+        self,
+        team_id: Optional[str],
+        deployment_id: Optional[str],
+        limit: int,
+        after: Optional[tuple[str, str]],
+        ecosystem: Optional[str] = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        with self._lock:
+            query_cache = self._get_query_cache_locked()
+            day = self._state.highest_day
+            if deployment_id is not None:
+                if ecosystem is not None:
+                    keys = query_cache["by_deployment_ecosystem"].get(
+                        (deployment_id, ecosystem), []
+                    )
+                else:
+                    keys = query_cache["by_deployment"].get(deployment_id, [])
+            elif team_id is not None:
+                if ecosystem is not None:
+                    keys = query_cache["by_team_ecosystem"].get((team_id, ecosystem), [])
+                else:
+                    keys = query_cache["by_team"].get(team_id, [])
+            else:
+                keys = (
+                    query_cache["by_ecosystem"].get(ecosystem, [])
+                    if ecosystem is not None
+                    else query_cache["all"]
+                )
+
+            start = bisect_right(keys, after) if after is not None else 0
+            page_keys: list[tuple[str, str]] = []
+            index = start
+            while index < len(keys) and len(page_keys) <= limit:
+                key = keys[index]
+                index += 1
+                if (
+                    team_id is not None
+                    and deployment_id is not None
+                    and self._state.deployments[key[0]].team_id != team_id
+                ):
+                    continue
+                page_keys.append(key)
+
+            has_more = len(page_keys) > limit
+            result: list[dict[str, Any]] = []
+            for key in page_keys[:limit]:
+                exp = self._state.open_exposures[key]
+                adv = self._state.advisories[exp.advisory_id]
+                result.append(
+                    {
+                        "deployment_id": exp.deployment_id,
+                        "advisory_id": exp.advisory_id,
+                        "ecosystem": exp.ecosystem,
+                        "package": exp.package,
+                        "version": exp.version,
+                        "opened_day": exp.opened_day,
+                        "fix_by": exp.fix_by,
+                        "exploited": adv.exploited_day is not None,
+                        "overdue": day > exp.fix_by,
+                    }
+                )
+            return result, has_more
+
+    def _get_query_cache_locked(self) -> dict[str, Any]:
+        if self._query_cache is None:
+            all_keys: list[tuple[str, str]] = []
+            by_deployment: dict[str, list[tuple[str, str]]] = {}
+            by_team: dict[str, list[tuple[str, str]]] = {}
+            by_ecosystem: dict[str, list[tuple[str, str]]] = {}
+            by_deployment_ecosystem: dict[tuple[str, str], list[tuple[str, str]]] = {}
+            by_team_ecosystem: dict[tuple[str, str], list[tuple[str, str]]] = {}
+            day = self._state.highest_day
+            overdue_count = 0
+            exploited_count = 0
+            risk = 0
+
+            for key in sorted(self._state.open_exposures):
+                exp = self._state.open_exposures[key]
+                dep = self._state.deployments[exp.deployment_id]
+                adv = self._state.advisories[exp.advisory_id]
+                is_exploited = adv.exploited_day is not None
+                is_overdue = day > exp.fix_by
+                if is_overdue:
+                    overdue_count += 1
+                if is_exploited:
+                    exploited_count += 1
+                risk += compute_weight(
+                    dep.criticality,
+                    adv.severity,
+                    is_exploited and adv.exploited_day <= day,
+                    is_overdue,
+                )
+
+                all_keys.append(key)
+                by_deployment.setdefault(exp.deployment_id, []).append(key)
+                by_team.setdefault(dep.team_id, []).append(key)
+                by_ecosystem.setdefault(exp.ecosystem, []).append(key)
+                by_deployment_ecosystem.setdefault(
+                    (exp.deployment_id, exp.ecosystem), []
+                ).append(key)
+                by_team_ecosystem.setdefault((dep.team_id, exp.ecosystem), []).append(key)
+
+            self._query_cache = {
+                "all": all_keys,
+                "by_deployment": by_deployment,
+                "by_team": by_team,
+                "by_ecosystem": by_ecosystem,
+                "by_deployment_ecosystem": by_deployment_ecosystem,
+                "by_team_ecosystem": by_team_ecosystem,
+                "summary": {
+                    "day": day,
+                    "open_exposures": len(all_keys),
+                    "overdue": overdue_count,
+                    "exploited_open": exploited_count,
+                    "risk": risk,
+                },
+            }
+        return self._query_cache
+
+    def compute_summary(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._get_query_cache_locked()["summary"])
+
+    # --- Test state endpoints ---
+
+    def reset(
+        self,
+        teams: list[dict[str, str]],
+        deployments: list[dict[str, Any]],
+        feed_token: str,
+        scanner_token: str,
+        ops_token: str,
+    ) -> None:
+        new_state = ServiceState()
+        new_state.highest_day = 0
+        new_state.feed_token = feed_token
+        new_state.scanner_token = scanner_token
+        new_state.ops_token = ops_token
+        new_state.used_tokens = {feed_token, scanner_token, ops_token}
+        for t in teams:
+            new_state.teams[t["team_id"]] = Team(team_id=t["team_id"], token=t["token"])
+            new_state.used_tokens.add(t["token"])
+        for d in deployments:
+            new_state.deployments[d["deployment_id"]] = Deployment(
+                deployment_id=d["deployment_id"],
+                team_id=d["team_id"],
+                criticality=d["criticality"],
+                windows=sorted(d["windows"]),
+            )
+        new_state.rebuild_indexes()
+
+        with self._lock:
+            self._begin()
+            try:
+                self._write_full_state_tx(new_state)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+            self._state = new_state
+
+    def export_state(self) -> dict[str, Any]:
+        with self._lock:
+            return self._state.to_export_dict()
+
+    def import_state(self, data: Any) -> None:
+        new_state = ServiceState.from_export_dict(data)
+        with self._lock:
+            self._begin()
+            try:
+                self._write_full_state_tx(new_state)
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+            self._state = new_state
