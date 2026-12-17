@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import os
 import sys
@@ -8,10 +9,15 @@ from fastapi import Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from exposure.storage import Storage, _namespace_legacy_callers
+from exposure.storage import (
+    LEGACY_EXPORT_FORMAT,
+    Storage,
+    _compute_export_digest,
+    _namespace_legacy_callers,
+)
 
 
-def test_legacy_callers_are_upgraded_only_when_unambiguous():
+def test_legacy_role_callers_take_precedence_over_matching_team_ids():
     records = [
         {"caller": "ops", "key": "role-key"},
         {"caller": "team-a", "key": "team-key"},
@@ -26,8 +32,73 @@ def test_legacy_callers_are_upgraded_only_when_unambiguous():
     assert records == [
         {"caller": "role:ops", "key": "role-key"},
         {"caller": "team:team-a", "key": "team-key"},
-        {"caller": "feed", "key": "collision-key"},
+        {"caller": "role:feed", "key": "collision-key"},
     ]
+
+
+def _remove_ecosystem(value):
+    if isinstance(value, list):
+        return [_remove_ecosystem(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _remove_ecosystem(item)
+            for key, item in value.items()
+            if key != "ecosystem"
+        }
+    return value
+
+
+def test_stage1_feed_retry_replays_when_team_is_named_feed():
+    source = Storage(":memory:")
+    target = Storage(":memory:")
+    try:
+        source.reset(
+            [{"team_id": "feed", "token": "team-feed-token"}],
+            [],
+            "feed-role-token",
+            "scanner-role-token",
+            "ops-role-token",
+        )
+        body = {"package": "lib", "version": "1.0.0", "day": 0}
+        original_status, original_body = source.op_create_release(
+            "role:feed",
+            "release-key",
+            "/releases",
+            body,
+            "lib",
+            "1.0.0",
+            0,
+            "plain",
+        )
+        assert original_status == 201
+
+        legacy = _remove_ecosystem(copy.deepcopy(source.export_state()))
+        legacy_response_body = _remove_ecosystem(copy.deepcopy(original_body))
+        legacy.pop("yanked_releases")
+        legacy.pop("freezes")
+        legacy["format"] = LEGACY_EXPORT_FORMAT
+        for record in legacy["idempotency_keys"]:
+            if record["caller"] == "role:feed":
+                record["caller"] = "feed"
+        payload = {key: value for key, value in legacy.items() if key != "digest"}
+        legacy["digest"] = _compute_export_digest(payload, LEGACY_EXPORT_FORMAT)
+
+        target.import_state(legacy)
+        replay_status, replay_body = target.op_create_release(
+            "role:feed",
+            "release-key",
+            "/releases",
+            body,
+            "lib",
+            "1.0.0",
+            0,
+            "plain",
+        )
+        assert replay_status == original_status
+        assert replay_body == legacy_response_body
+    finally:
+        source.close()
+        target.close()
 
 
 def _request(path, body, key):
@@ -160,5 +231,6 @@ def test_role_and_team_identities_remain_separate():
 
 
 if __name__ == "__main__":
-    test_legacy_callers_are_upgraded_only_when_unambiguous()
+    test_legacy_role_callers_take_precedence_over_matching_team_ids()
+    test_stage1_feed_retry_replays_when_team_is_named_feed()
     test_role_and_team_identities_remain_separate()

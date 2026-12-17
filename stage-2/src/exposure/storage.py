@@ -93,9 +93,9 @@ def _namespace_legacy_callers(
     role_names = {"feed", "scanner", "ops"}
     for record in records:
         caller = record["caller"]
-        if caller in role_names and caller not in team_ids:
+        if caller in role_names:
             record["caller"] = role_principal(caller)
-        elif caller in team_ids and caller not in role_names:
+        elif caller in team_ids:
             record["caller"] = team_principal(caller)
 
 
