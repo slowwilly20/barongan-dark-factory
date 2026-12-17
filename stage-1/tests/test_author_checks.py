@@ -402,6 +402,14 @@ def test_plans_summary_export_import_and_crash_restart(client_and_db):
     assert client.post("/_test/import", json={"bogus": 1}).status_code == 422
     assert client.get("/summary", headers=auth("tok-ops")).json()["open_exposures"] == 4
 
+    # Inconsistent import (open_exposures cleared while exposures hold) returns 422 and changes nothing
+    tampered = dict(exported)
+    tampered["open_exposures"] = []
+    r = client.post("/_test/import", json=tampered)
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "validation_failed"
+    assert client.get("/summary", headers=auth("tok-ops")).json()["open_exposures"] == 4
+
     # Reset and import exported state restores everything
     reset_default(client)
     assert client.get("/summary", headers=auth("tok-ops")).json()["open_exposures"] == 0

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -39,6 +40,7 @@ def validate_idempotency_key(v: str) -> str:
     return v
 
 
+@lru_cache(maxsize=16384)
 def parse_version(v: str) -> tuple[int, int, int]:
     """Parse version string into comparable tuple."""
     major, minor, patch = v.split(".")

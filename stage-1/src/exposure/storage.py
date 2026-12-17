@@ -1,7 +1,9 @@
 """Crash-safe SQLite-backed storage layer for the Exposure service."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -35,6 +37,7 @@ from .models import (
 EXPORT_FORMAT = "exposure-stage1-v1"
 EXPORT_KEYS = {
     "format",
+    "digest",
     "highest_day",
     "feed_token",
     "scanner_token",
@@ -50,6 +53,11 @@ EXPORT_KEYS = {
     "plans",
     "idempotency_keys",
 }
+
+
+def _compute_export_digest(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(b"exposure-stage1-v1:" + canonical).hexdigest()
 
 
 def default_db_path() -> str:
@@ -73,6 +81,7 @@ class ServiceState:
     teams: dict[str, Team] = field(default_factory=dict)
     deployments: dict[str, Deployment] = field(default_factory=dict)
     releases: dict[tuple[str, str], Release] = field(default_factory=dict)
+    releases_by_package: dict[str, list[tuple[tuple[int, int, int], str]]] = field(default_factory=dict)
     advisories: dict[str, Advisory] = field(default_factory=dict)
     advisories_by_package: dict[str, list[str]] = field(default_factory=dict)
     open_exposures: dict[tuple[str, str], OpenExposure] = field(default_factory=dict)
@@ -91,6 +100,11 @@ class ServiceState:
         self.advisories_by_package = {}
         for adv_id, adv in self.advisories.items():
             self.advisories_by_package.setdefault(adv.package, []).append(adv_id)
+        self.releases_by_package = {}
+        for pkg, ver in self.releases.keys():
+            self.releases_by_package.setdefault(pkg, []).append((parse_version(ver), ver))
+        for vers in self.releases_by_package.values():
+            vers.sort()
         self.token_to_caller = {}
         if self.feed_token:
             self.token_to_caller[self.feed_token] = "feed"
@@ -102,7 +116,7 @@ class ServiceState:
             self.token_to_caller[team.token] = team_id
 
     def to_export_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "format": EXPORT_FORMAT,
             "highest_day": self.highest_day,
             "feed_token": self.feed_token,
@@ -188,6 +202,8 @@ class ServiceState:
                 for rec in sorted(self.idempotency_keys.values(), key=lambda x: (x.caller, x.key))
             ],
         }
+        payload["digest"] = _compute_export_digest(payload)
+        return payload
 
     @classmethod
     def from_export_dict(cls, data: Any) -> "ServiceState":
@@ -197,6 +213,13 @@ class ServiceState:
             raise ValueError("unexpected or missing import keys")
         if data["format"] != EXPORT_FORMAT:
             raise ValueError("invalid export format")
+        digest = data["digest"]
+        if not isinstance(digest, str):
+            raise ValueError("invalid export digest")
+        payload_without_digest = {k: v for k, v in data.items() if k != "digest"}
+        expected_digest = _compute_export_digest(payload_without_digest)
+        if not hmac.compare_digest(digest, expected_digest):
+            raise ValueError("export digest mismatch")
 
         def _is_int(x: Any) -> bool:
             return isinstance(x, int) and not isinstance(x, bool)
@@ -501,6 +524,73 @@ class ServiceState:
             )
 
         state.rebuild_indexes()
+
+        # Cross-entity semantic consistency checks
+        for dep in state.deployments.values():
+            if dep.last_scan_day is None and dep.packages:
+                raise ValueError("unscanned deployment cannot have packages")
+            for p in dep.packages:
+                rel = state.releases.get((p["package"], p["version"]))
+                if rel is None or (dep.last_scan_day is not None and rel.day > dep.last_scan_day):
+                    raise ValueError("deployment runs unreleased package version")
+
+        for adv in state.advisories.values():
+            if adv.exploited_day is not None and adv.exploited_day < adv.published_day:
+                raise ValueError("exploited_day precedes published_day")
+
+        expected_exposures: dict[tuple[str, str], tuple[str, str]] = {}
+        for dep in state.deployments.values():
+            for p in dep.packages:
+                for aid in state.advisories_by_package.get(p["package"], []):
+                    adv = state.advisories[aid]
+                    if version_in_any_range(p["version"], adv.ranges):
+                        expected_exposures[(dep.deployment_id, aid)] = (p["package"], p["version"])
+
+        if set(state.open_exposures.keys()) != set(expected_exposures.keys()):
+            raise ValueError("open_exposures inconsistent with deployments and advisories")
+
+        for (did, aid), exp in state.open_exposures.items():
+            expected_pkg, expected_ver = expected_exposures[(did, aid)]
+            adv = state.advisories[aid]
+            dep = state.deployments[did]
+            if exp.package != expected_pkg or exp.version != expected_ver:
+                raise ValueError("open_exposure package/version mismatch")
+            if exp.fix_by != compute_fix_by(exp.opened_day, adv.severity):
+                raise ValueError("open_exposure fix_by mismatch")
+            if exp.opened_day < adv.published_day or dep.last_scan_day is None:
+                raise ValueError("open_exposure opened_day inconsistent")
+
+        for s in state.scans:
+            if s.deployment_id not in state.deployments:
+                raise ValueError("scan references unknown deployment")
+            seen_scan_pkgs: set[str] = set()
+            for p in s.packages:
+                if p["package"] in seen_scan_pkgs:
+                    raise ValueError("duplicate package in scan")
+                seen_scan_pkgs.add(p["package"])
+                rel = state.releases.get((p["package"], p["version"]))
+                if rel is None or rel.day > s.day:
+                    raise ValueError("scan references unreleased package version")
+
+        for c in state.changes:
+            if c.deployment_id not in state.deployments or (c.criticality is None and c.windows is None):
+                raise ValueError("invalid change record")
+
+        for plan in state.plans.values():
+            if len(plan.upgrades) > plan.slots:
+                raise ValueError("plan exceeds slots")
+            seen_upgs: set[tuple[str, str]] = set()
+            for u in plan.upgrades:
+                if u["deployment_id"] not in state.deployments:
+                    raise ValueError("plan references unknown deployment")
+                ukey = (u["deployment_id"], u["package"])
+                if ukey in seen_upgs:
+                    raise ValueError("duplicate deployment/package in plan")
+                seen_upgs.add(ukey)
+                rel = state.releases.get((u["package"], u["version"]))
+                if rel is None or rel.day > plan.day:
+                    raise ValueError("plan references unreleased package version")
+
         return state
 
 
@@ -691,6 +781,73 @@ class Storage:
             )
 
         state.rebuild_indexes()
+
+        # Cross-entity semantic consistency checks
+        for dep in state.deployments.values():
+            if dep.last_scan_day is None and dep.packages:
+                raise ValueError("unscanned deployment cannot have packages")
+            for p in dep.packages:
+                rel = state.releases.get((p["package"], p["version"]))
+                if rel is None or (dep.last_scan_day is not None and rel.day > dep.last_scan_day):
+                    raise ValueError("deployment runs unreleased package version")
+
+        for adv in state.advisories.values():
+            if adv.exploited_day is not None and adv.exploited_day < adv.published_day:
+                raise ValueError("exploited_day precedes published_day")
+
+        expected_exposures: dict[tuple[str, str], tuple[str, str]] = {}
+        for dep in state.deployments.values():
+            for p in dep.packages:
+                for aid in state.advisories_by_package.get(p["package"], []):
+                    adv = state.advisories[aid]
+                    if version_in_any_range(p["version"], adv.ranges):
+                        expected_exposures[(dep.deployment_id, aid)] = (p["package"], p["version"])
+
+        if set(state.open_exposures.keys()) != set(expected_exposures.keys()):
+            raise ValueError("open_exposures inconsistent with deployments and advisories")
+
+        for (did, aid), exp in state.open_exposures.items():
+            expected_pkg, expected_ver = expected_exposures[(did, aid)]
+            adv = state.advisories[aid]
+            dep = state.deployments[did]
+            if exp.package != expected_pkg or exp.version != expected_ver:
+                raise ValueError("open_exposure package/version mismatch")
+            if exp.fix_by != compute_fix_by(exp.opened_day, adv.severity):
+                raise ValueError("open_exposure fix_by mismatch")
+            if exp.opened_day < adv.published_day or dep.last_scan_day is None:
+                raise ValueError("open_exposure opened_day inconsistent")
+
+        for s in state.scans:
+            if s.deployment_id not in state.deployments:
+                raise ValueError("scan references unknown deployment")
+            seen_scan_pkgs: set[str] = set()
+            for p in s.packages:
+                if p["package"] in seen_scan_pkgs:
+                    raise ValueError("duplicate package in scan")
+                seen_scan_pkgs.add(p["package"])
+                rel = state.releases.get((p["package"], p["version"]))
+                if rel is None or rel.day > s.day:
+                    raise ValueError("scan references unreleased package version")
+
+        for c in state.changes:
+            if c.deployment_id not in state.deployments or (c.criticality is None and c.windows is None):
+                raise ValueError("invalid change record")
+
+        for plan in state.plans.values():
+            if len(plan.upgrades) > plan.slots:
+                raise ValueError("plan exceeds slots")
+            seen_upgs: set[tuple[str, str]] = set()
+            for u in plan.upgrades:
+                if u["deployment_id"] not in state.deployments:
+                    raise ValueError("plan references unknown deployment")
+                ukey = (u["deployment_id"], u["package"])
+                if ukey in seen_upgs:
+                    raise ValueError("duplicate deployment/package in plan")
+                seen_upgs.add(ukey)
+                rel = state.releases.get((u["package"], u["version"]))
+                if rel is None or rel.day > plan.day:
+                    raise ValueError("plan references unreleased package version")
+
         return state
 
     def _write_full_state_tx(self, state: ServiceState) -> None:
@@ -1031,6 +1188,10 @@ class Storage:
                 raise
 
             self._state.releases[(package, version)] = release
+            pkg_list = self._state.releases_by_package.setdefault(package, [])
+            entry = (parse_version(version), version)
+            idx = bisect_left(pkg_list, entry)
+            pkg_list.insert(idx, entry)
             self._state.highest_day = new_highest
             self._state.idempotency_keys[(caller, key)] = rec
             return (201, resp_body)
@@ -1390,17 +1551,14 @@ class Storage:
             return (200, resp_body)
 
     def _generate_plan_locked(self, day: int, slots: int) -> list[dict[str, str]]:
-        if slots == 0:
+        if slots == 0 or not self._state.open_exposures:
             return []
 
-        versions_by_pkg: dict[str, list[str]] = {}
-        for pkg, ver in self._state.releases.keys():
-            versions_by_pkg.setdefault(pkg, []).append(ver)
-        for pkg in versions_by_pkg:
-            versions_by_pkg[pkg].sort(key=parse_version)
-
-        # Group open exposures on in-window deployments by (deployment_id, package)
-        exps_by_dep_pkg: dict[tuple[str, str], list[tuple[OpenExposure, Advisory, int]]] = {}
+        # Group open exposures on in-window deployments by (deployment_id, package).
+        # Store base_weight (without criticality) so identical (pkg, curr_ver, adv_base_weights)
+        # groups can share the closing-version calculation across deployments.
+        exps_by_dep_pkg: dict[tuple[str, str], list[tuple[Advisory, int]]] = {}
+        curr_ver_by_dep_pkg: dict[tuple[str, str], str] = {}
         day_mod = day % 7
         for exp in self._state.open_exposures.values():
             dep = self._state.deployments[exp.deployment_id]
@@ -1409,37 +1567,110 @@ class Storage:
             adv = self._state.advisories[exp.advisory_id]
             exploited = adv.exploited_day is not None and adv.exploited_day <= day
             overdue = day > exp.fix_by
-            weight = compute_weight(dep.criticality, adv.severity, exploited, overdue)
-            exps_by_dep_pkg.setdefault((exp.deployment_id, exp.package), []).append((exp, adv, weight))
+            base_weight = adv.severity * (10 if exploited else 1) * (5 if overdue else 1)
+            dp_key = (exp.deployment_id, exp.package)
+            exps_by_dep_pkg.setdefault(dp_key, []).append((adv, base_weight))
+            curr_ver_by_dep_pkg[dp_key] = exp.version
 
-        # For each (deployment_id, package), choose the newer released version that
-        # closes the maximum total weight of open exposures (breaking ties by more
-        # exposures closed, then oldest closing version).
-        candidates: list[tuple[int, int, str, str, str]] = []
-        for (dep_id, pkg), items in exps_by_dep_pkg.items():
-            current_ver = items[0][0].version
-            newer_vers = [v for v in versions_by_pkg.get(pkg, []) if version_compare(v, current_ver) > 0]
-            if not newer_vers:
+        if not exps_by_dep_pkg:
+            return []
+
+        # Precompute sorted version tuples per referenced package
+        pkg_v_tuples: dict[str, list[tuple[int, int, int]]] = {}
+        pkg_v_strs: dict[str, list[str]] = {}
+        for _, pkg in exps_by_dep_pkg.keys():
+            if pkg not in pkg_v_tuples:
+                entries = self._state.releases_by_package.get(pkg, [])
+                pkg_v_tuples[pkg] = [vt for vt, _ in entries]
+                pkg_v_strs[pkg] = [vs for _, vs in entries]
+
+        # Precompute closed-version index intervals [a, b) per referenced advisory via bisect
+        adv_closed_intervals: dict[str, list[tuple[int, int]]] = {}
+        for (_, pkg), items in exps_by_dep_pkg.items():
+            v_tuples = pkg_v_tuples[pkg]
+            r_len = len(v_tuples)
+            if r_len == 0:
                 continue
-            best_ver: Optional[str] = None
-            best_weight = -1
-            best_count = 0
-            for v in newer_vers:
-                closed_weight = 0
-                closed_count = 0
-                for _, adv, w in items:
-                    if not version_in_any_range(v, adv.ranges):
-                        closed_weight += w
-                        closed_count += 1
-                if closed_count > 0 and (
-                    closed_weight > best_weight
-                    or (closed_weight == best_weight and closed_count > best_count)
-                ):
-                    best_weight = closed_weight
-                    best_count = closed_count
-                    best_ver = v
-            if best_ver is not None:
-                candidates.append((best_weight, best_count, dep_id, pkg, best_ver))
+            for adv, _ in items:
+                if adv.advisory_id in adv_closed_intervals:
+                    continue
+                covered: list[tuple[int, int]] = []
+                for rng in adv.ranges:
+                    intro = rng["introduced"]
+                    fixed = rng["fixed"]
+                    lo = bisect_left(v_tuples, parse_version(intro)) if intro is not None else 0
+                    hi = bisect_left(v_tuples, parse_version(fixed)) if fixed is not None else r_len
+                    if lo < hi:
+                        covered.append((lo, hi))
+                covered.sort()
+                merged: list[tuple[int, int]] = []
+                for lo, hi in covered:
+                    if merged and lo <= merged[-1][1]:
+                        if hi > merged[-1][1]:
+                            merged[-1] = (merged[-1][0], hi)
+                    else:
+                        merged.append((lo, hi))
+                intervals: list[tuple[int, int]] = []
+                pos = 0
+                for lo, hi in merged:
+                    if pos < lo:
+                        intervals.append((pos, lo))
+                    pos = hi
+                if pos < r_len:
+                    intervals.append((pos, r_len))
+                adv_closed_intervals[adv.advisory_id] = intervals
+
+        # Memoize best closing upgrade per (pkg, first_newer_idx, sorted (advisory_id, base_weight)...)
+        memo: dict[tuple[Any, ...], Optional[tuple[int, int, str]]] = {}
+        candidates: list[tuple[int, int, str, str, str]] = []
+
+        for (dep_id, pkg), items in exps_by_dep_pkg.items():
+            v_tuples = pkg_v_tuples[pkg]
+            r_len = len(v_tuples)
+            if r_len == 0:
+                continue
+            first_newer_idx = bisect_right(v_tuples, parse_version(curr_ver_by_dep_pkg[(dep_id, pkg)]))
+            if first_newer_idx >= r_len:
+                continue
+
+            items_sorted = sorted(items, key=lambda x: x[0].advisory_id)
+            memo_key = (pkg, first_newer_idx, tuple((adv.advisory_id, bw) for adv, bw in items_sorted))
+            cached = memo.get(memo_key)
+            if cached is None and memo_key not in memo:
+                diff_w = [0] * (r_len + 1)
+                diff_c = [0] * (r_len + 1)
+                for adv, bw in items_sorted:
+                    for a, b in adv_closed_intervals[adv.advisory_id]:
+                        if b <= first_newer_idx:
+                            continue
+                        start = a if a > first_newer_idx else first_newer_idx
+                        diff_w[start] += bw
+                        diff_w[b] -= bw
+                        diff_c[start] += 1
+                        diff_c[b] -= 1
+
+                running_w = 0
+                running_c = 0
+                best_bw = -1
+                best_cnt = 0
+                best_idx = -1
+                for idx in range(first_newer_idx, r_len):
+                    running_w += diff_w[idx]
+                    running_c += diff_c[idx]
+                    if running_c > 0 and (
+                        running_w > best_bw or (running_w == best_bw and running_c > best_cnt)
+                    ):
+                        best_bw = running_w
+                        best_cnt = running_c
+                        best_idx = idx
+                if best_idx >= 0:
+                    cached = (best_bw, best_cnt, pkg_v_strs[pkg][best_idx])
+                memo[memo_key] = cached
+
+            if cached is not None:
+                best_bw, best_cnt, best_ver = cached
+                crit = self._state.deployments[dep_id].criticality
+                candidates.append((best_bw * crit, best_cnt, dep_id, pkg, best_ver))
 
         candidates.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
         return [
