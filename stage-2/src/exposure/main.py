@@ -26,7 +26,11 @@ from .models import (
     validate_id,
     validate_idempotency_key,
 )
-from .storage import Storage
+from .storage import (
+    Storage,
+    is_role_principal,
+    principal_team_id,
+)
 
 storage = Storage()
 
@@ -200,7 +204,7 @@ def get_caller(authorization: Optional[str]) -> str:
 
 
 def require_role(caller: str, allowed: tuple[str, ...]) -> None:
-    if caller not in allowed:
+    if not any(is_role_principal(caller, role) for role in allowed):
         raise_error("forbidden", "token not allowed for this endpoint", 403)
 
 
@@ -369,7 +373,7 @@ async def create_yank(request: Request, authorization: Optional[str] = Header(No
 @app.post("/freezes", status_code=201)
 async def create_freeze(request: Request, authorization: Optional[str] = Header(None)):
     caller = get_caller(authorization)
-    if caller in ("feed", "scanner"):
+    if is_role_principal(caller, "feed") or is_role_principal(caller, "scanner"):
         raise_error("forbidden", "token not allowed for this endpoint", 403)
 
     body = await parse_json_object(request)
@@ -492,7 +496,7 @@ async def report_scan(
 @app.get("/deployments/{deployment_id}", status_code=200)
 async def get_deployment(deployment_id: str, authorization: Optional[str] = Header(None)):
     caller = get_caller(authorization)
-    if caller in ("feed", "scanner"):
+    if is_role_principal(caller, "feed") or is_role_principal(caller, "scanner"):
         raise_error("forbidden", "token not allowed for this endpoint", 403)
 
     validate_path_id(deployment_id)
@@ -500,7 +504,10 @@ async def get_deployment(deployment_id: str, authorization: Optional[str] = Head
     if deployment is None:
         raise_error("not_found", "deployment not found", 404)
 
-    if caller != "ops" and caller != deployment.team_id:
+    if (
+        not is_role_principal(caller, "ops")
+        and principal_team_id(caller) != deployment.team_id
+    ):
         raise_error("not_found", "deployment not found", 404)
 
     return JSONResponse(
@@ -585,7 +592,7 @@ async def get_exposures(
     ecosystem: Optional[str] = Query(None),
 ):
     caller = get_caller(authorization)
-    if caller in ("feed", "scanner"):
+    if is_role_principal(caller, "feed") or is_role_principal(caller, "scanner"):
         raise_error("forbidden", "token not allowed for this endpoint", 403)
 
     if deployment_id is not None:
@@ -593,7 +600,10 @@ async def get_exposures(
         deployment = storage.get_deployment(deployment_id)
         if deployment is None:
             raise_error("not_found", "deployment not found", 404)
-        if caller != "ops" and caller != deployment.team_id:
+        if (
+            not is_role_principal(caller, "ops")
+            and principal_team_id(caller) != deployment.team_id
+        ):
             raise_error("not_found", "deployment not found", 404)
 
     parsed_limit = 100
@@ -621,7 +631,7 @@ async def get_exposures(
         except ValueError:
             raise_error("validation_failed", "invalid ecosystem parameter", 422)
 
-    team_id = None if caller == "ops" else caller
+    team_id = None if is_role_principal(caller, "ops") else principal_team_id(caller)
     exposures, has_more = storage.get_exposures(
         team_id, deployment_id, parsed_limit, after_tuple, ecosystem
     )

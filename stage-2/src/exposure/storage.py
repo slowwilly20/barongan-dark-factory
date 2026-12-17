@@ -62,9 +62,41 @@ LEGACY_EXPORT_KEYS = {
 EXPORT_KEYS = LEGACY_EXPORT_KEYS | {"yanked_releases", "freezes"}
 
 
+def role_principal(role: str) -> str:
+    return f"role:{role}"
+
+
+def team_principal(team_id: str) -> str:
+    return f"team:{team_id}"
+
+
+def is_role_principal(principal: str, role: str) -> bool:
+    return principal == role_principal(role)
+
+
+def principal_team_id(principal: str) -> Optional[str]:
+    prefix = "team:"
+    if principal.startswith(prefix):
+        return principal[len(prefix):]
+    return None
+
+
 def _compute_export_digest(payload: dict[str, Any], export_format: str = EXPORT_FORMAT) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(f"{export_format}:".encode("ascii") + canonical).hexdigest()
+
+
+def _namespace_legacy_callers(
+    teams: list[dict[str, Any]], records: list[dict[str, Any]]
+) -> None:
+    team_ids = {team["team_id"] for team in teams}
+    role_names = {"feed", "scanner", "ops"}
+    for record in records:
+        caller = record["caller"]
+        if caller in role_names and caller not in team_ids:
+            record["caller"] = role_principal(caller)
+        elif caller in team_ids and caller not in role_names:
+            record["caller"] = team_principal(caller)
 
 
 def _upgrade_stage1_export(data: dict[str, Any]) -> dict[str, Any]:
@@ -98,6 +130,7 @@ def _upgrade_stage1_export(data: dict[str, Any]) -> dict[str, Any]:
     for plan in upgraded["plans"]:
         for upgrade in plan["upgrades"]:
             upgrade["ecosystem"] = "plain"
+    _namespace_legacy_callers(upgraded["teams"], upgraded["idempotency_keys"])
     upgraded["yanked_releases"] = []
     upgraded["freezes"] = []
     upgraded_payload = {key: value for key, value in upgraded.items() if key != "digest"}
@@ -154,13 +187,13 @@ class ServiceState:
             versions.sort(key=cmp_to_key(lambda a, b: version_compare(a, b, ecosystem)))
         self.token_to_caller = {}
         if self.feed_token:
-            self.token_to_caller[self.feed_token] = "feed"
+            self.token_to_caller[self.feed_token] = role_principal("feed")
         if self.scanner_token:
-            self.token_to_caller[self.scanner_token] = "scanner"
+            self.token_to_caller[self.scanner_token] = role_principal("scanner")
         if self.ops_token:
-            self.token_to_caller[self.ops_token] = "ops"
+            self.token_to_caller[self.ops_token] = role_principal("ops")
         for team_id, team in self.teams.items():
-            self.token_to_caller[team.token] = team_id
+            self.token_to_caller[team.token] = team_principal(team_id)
 
     def get_release(self, ecosystem: str, package: str, version: str) -> Optional[Release]:
         versions = self.releases_by_package.get((ecosystem, package), [])
@@ -1432,13 +1465,13 @@ class Storage:
                 self._state.token_to_caller.pop(old_token, None)
             if team_id is not None:
                 self._state.teams[team_id].token = new_token
-                self._state.token_to_caller[new_token] = team_id
+                self._state.token_to_caller[new_token] = team_principal(team_id)
             elif role == "feed":
                 self._state.feed_token = new_token
-                self._state.token_to_caller[new_token] = "feed"
+                self._state.token_to_caller[new_token] = role_principal("feed")
             else:
                 self._state.scanner_token = new_token
-                self._state.token_to_caller[new_token] = "scanner"
+                self._state.token_to_caller[new_token] = role_principal("scanner")
             self._state.used_tokens.add(new_token)
             self._state.highest_day = new_highest
             self._state.idempotency_keys[(caller, key)] = rec
@@ -1586,7 +1619,10 @@ class Storage:
                 )
 
             deployment = self._state.deployments.get(deployment_id)
-            if deployment is None or (caller != "ops" and deployment.team_id != caller):
+            if deployment is None or (
+                not is_role_principal(caller, "ops")
+                and deployment.team_id != principal_team_id(caller)
+            ):
                 return self._record_refusal_locked(
                     caller, key, path, body_hash, 404, "not_found", "deployment not found"
                 )
