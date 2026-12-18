@@ -46,7 +46,8 @@ _PlanPackageRanks = tuple[tuple[int, OpenExposure, Optional[int], int], ...]
 _PlanEligibleReleases = tuple[tuple[str, int], ...]
 _PlanReleaseCatalog = tuple[_PlanEligibleReleases, tuple[int, ...], tuple[int, ...]]
 _PlanCandidate = tuple[int, int, _PlanReleaseCatalog]
-_PlanPackageCandidates = tuple[tuple[_PlanCandidate, ...], ...]
+_PlanCandidateBuckets = tuple[tuple[int, tuple[_PlanCandidate, ...]], ...]
+_PlanPackageCandidates = tuple[_PlanCandidateBuckets, _PlanCandidateBuckets]
 _PlanPackageSignature = tuple[
     str, str, tuple[tuple[int, str, str, Optional[int], int], ...]
 ]
@@ -2215,9 +2216,6 @@ class Storage:
                 for advisory in self._state.advisories.values()
                 if advisory.exploited_day is not None
             }
-            event_days.update(
-                exposure.fix_by + 1 for exposure in self._state.open_exposures.values()
-            )
             self._plan_score_event_days = tuple(sorted(event_days))
         return self._plan_score_event_days
 
@@ -2324,7 +2322,7 @@ class Storage:
             ] = {}
             for signature in set(package_signatures.values()):
                 ecosystem, package, entries = signature
-                groups: list[list[_PlanCandidate]] = [[], [], [], []]
+                groups: list[dict[int, list[_PlanCandidate]]] = [{}, {}]
                 for entry_index, (
                     base_weight,
                     advisory_id,
@@ -2333,8 +2331,7 @@ class Storage:
                     fix_by,
                 ) in enumerate(entries):
                     exploited = exploited_day is not None and exploited_day <= day
-                    overdue = day > fix_by
-                    group_index = (2 if exploited else 0) + (1 if overdue else 0)
+                    group_index = 1 if exploited else 0
                     advisory = self._state.advisories[advisory_id]
                     release_cache_key = (
                         ecosystem,
@@ -2420,10 +2417,16 @@ class Storage:
                     lower = eligible_prefix_counts[base_start]
                     if lower >= len(release_versions):
                         continue
-                    groups[group_index].append((entry_index, lower, release_catalog))
+                    groups[group_index].setdefault(fix_by, []).append(
+                        (entry_index, lower, release_catalog)
+                    )
 
                 grouped_candidates[signature] = tuple(
-                    tuple(group) for group in groups
+                    tuple(
+                        (fix_by, tuple(candidate_entries))
+                        for fix_by, candidate_entries in sorted(group.items())
+                    )
+                    for group in groups
                 )
 
             package_candidates = grouped_candidates
@@ -2455,12 +2458,16 @@ class Storage:
             if day_of_week not in deployment.windows or deployment_id in frozen_deployments:
                 continue
             groups = package_candidates[package_signatures[package_key]]
+            ranked_groups = []
+            for exploited, deadline_groups in enumerate(groups):
+                for fix_by, candidate_entries in deadline_groups:
+                    overdue = day > fix_by
+                    multiplier = (10 if exploited else 1) * (5 if overdue else 1)
+                    ranked_groups.append(
+                        ranked_group(multiplier, entries, candidate_entries)
+                    )
             package_ranked = merge(
-                *(
-                    ranked_group(multiplier, entries, group_entries)
-                    for multiplier, group_entries in zip((1, 5, 10, 50), groups)
-                    if group_entries
-                ),
+                *ranked_groups,
                 key=lambda item: (item[0], item[1], item[2]),
             )
             candidate = next(package_ranked, None)
