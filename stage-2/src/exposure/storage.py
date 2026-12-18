@@ -2156,17 +2156,21 @@ class Storage:
         ]
 
     def _generate_plan_locked(self, day: int, slots: int) -> list[dict[str, str]]:
+        if slots == 0:
+            return []
+
         ranked: list[tuple[int, str, str, OpenExposure]] = []
         day_of_week = day % 7
+        frozen_deployments = {
+            freeze.deployment_id
+            for freeze in self._state.freezes
+            if freeze.from_day <= day <= freeze.until
+        }
         for exposure in self._state.open_exposures.values():
             deployment = self._state.deployments[exposure.deployment_id]
             if day_of_week not in deployment.windows:
                 continue
-            if any(
-                freeze.deployment_id == deployment.deployment_id
-                and freeze.from_day <= day <= freeze.until
-                for freeze in self._state.freezes
-            ):
+            if deployment.deployment_id in frozen_deployments:
                 continue
             advisory = self._state.advisories[exposure.advisory_id]
             exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
@@ -2178,27 +2182,46 @@ class Storage:
         upgrades: list[dict[str, str]] = []
         upgraded_packages: set[tuple[str, str, str]] = set()
         occupied_slots: set[tuple[str, ...]] = set()
+        release_candidates_cache: dict[tuple[str, str, str, str], tuple[str, ...]] = {}
 
         for _, deployment_id, _, exposure in ranked:
             package_key = (deployment_id, exposure.ecosystem, exposure.package)
             if package_key in upgraded_packages:
                 continue
+            if exposure.ecosystem == "plain" and len(occupied_slots) >= slots:
+                continue
             advisory = self._state.advisories[exposure.advisory_id]
             versions = self._state.releases_by_package.get(
                 (exposure.ecosystem, exposure.package), []
             )
+            cache_key = (
+                exposure.ecosystem,
+                exposure.package,
+                exposure.version,
+                advisory.advisory_id,
+            )
+            candidate_versions = release_candidates_cache.get(cache_key)
+            if candidate_versions is None:
+                eligible_versions = []
+                for version in versions:
+                    if version_compare(version, exposure.version, exposure.ecosystem) <= 0:
+                        continue
+                    release = self._state.releases[
+                        (exposure.ecosystem, exposure.package, version)
+                    ]
+                    if release.day > day:
+                        continue
+                    if (exposure.ecosystem, exposure.package, version) in self._state.yanked_releases:
+                        continue
+                    if version_in_any_range(version, advisory.ranges, exposure.ecosystem):
+                        continue
+                    eligible_versions.append(version)
+                candidate_versions = tuple(eligible_versions)
+                release_candidates_cache[cache_key] = candidate_versions
+
             chosen: Optional[str] = None
             chosen_slot: Optional[tuple[str, ...]] = None
-            for version in versions:
-                if version_compare(version, exposure.version, exposure.ecosystem) <= 0:
-                    continue
-                release = self._state.releases[(exposure.ecosystem, exposure.package, version)]
-                if release.day > day:
-                    continue
-                if (exposure.ecosystem, exposure.package, version) in self._state.yanked_releases:
-                    continue
-                if version_in_any_range(version, advisory.ranges, exposure.ecosystem):
-                    continue
+            for version in candidate_versions:
                 slot = (
                     ("plain", deployment_id, exposure.package)
                     if exposure.ecosystem == "plain"
