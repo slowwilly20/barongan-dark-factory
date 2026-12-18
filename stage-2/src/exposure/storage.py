@@ -2329,6 +2329,10 @@ class Storage:
             for signature in set(package_signatures.values()):
                 ecosystem, package, entries = signature
                 groups: list[dict[int, list[_PlanCandidate]]] = [{}, {}]
+                group_profiles: list[dict[int, set[tuple[tuple[str, int], ...]]]] = [
+                    {},
+                    {},
+                ]
                 for entry_index, (
                     base_weight,
                     advisory_id,
@@ -2423,6 +2427,13 @@ class Storage:
                     lower = eligible_prefix_counts[base_start]
                     if lower >= len(release_versions):
                         continue
+                    release_profile = release_versions[lower:]
+                    seen_profiles = group_profiles[group_index].setdefault(
+                        fix_by, set()
+                    )
+                    if release_profile in seen_profiles:
+                        continue
+                    seen_profiles.add(release_profile)
                     groups[group_index].setdefault(fix_by, []).append(
                         (entry_index, lower, release_catalog)
                     )
