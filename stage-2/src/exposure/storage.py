@@ -4,7 +4,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from copy import deepcopy
 from functools import cmp_to_key
-from heapq import merge
+from heapq import heappop, heappush, merge
 import hashlib
 import hmac
 import json
@@ -42,6 +42,9 @@ from .models import (
 
 LEGACY_EXPORT_FORMAT = "exposure-stage1-v1"
 EXPORT_FORMAT = "exposure-stage2-v1"
+_PlanCandidate = tuple[int, OpenExposure, tuple[str, ...]]
+_PlanPackageCandidates = tuple[tuple[_PlanCandidate, ...], ...]
+_PlanPackageRanks = tuple[tuple[int, OpenExposure, Optional[int], int], ...]
 LEGACY_EXPORT_KEYS = {
     "format",
     "digest",
@@ -847,13 +850,10 @@ class Storage:
             tuple[int, int, int], tuple[tuple[str, str, str, str], ...]
         ] = {}
         self._plan_rank_cache: dict[
-            int,
-            tuple[
-                tuple[tuple[int, str, str, OpenExposure, Optional[int], int], ...], ...
-            ],
+            int, dict[tuple[str, str, str], _PlanPackageCandidates]
         ] = {}
-        self._plan_base_rank: Optional[
-            tuple[tuple[int, str, str, OpenExposure, Optional[int], int], ...]
+        self._plan_base_packages: Optional[
+            dict[tuple[str, str, str], _PlanPackageRanks]
         ] = None
         self._plan_only_plain = True
         self._conn = sqlite3.connect(
@@ -1316,7 +1316,7 @@ class Storage:
             self._plan_event_days = None
             self._plan_cache.clear()
             self._plan_rank_cache.clear()
-            self._plan_base_rank = None
+            self._plan_base_packages = None
             self._plan_only_plain = True
 
     def _rollback(self) -> None:
@@ -2193,20 +2193,25 @@ class Storage:
             self._plan_event_days = tuple(sorted(event_days))
         return self._plan_event_days
 
-    def _plan_base_rank_locked(
+    def _plan_base_packages_locked(
         self,
-    ) -> tuple[tuple[int, str, str, OpenExposure, Optional[int], int], ...]:
-        if self._plan_base_rank is None:
-            ranked = []
+    ) -> dict[tuple[str, str, str], _PlanPackageRanks]:
+        if self._plan_base_packages is None:
+            grouped: dict[
+                tuple[str, str, str], list[tuple[int, OpenExposure, Optional[int], int]]
+            ] = {}
             only_plain = True
             for exposure in self._state.open_exposures.values():
                 deployment = self._state.deployments[exposure.deployment_id]
                 advisory = self._state.advisories[exposure.advisory_id]
-                ranked.append(
+                package_key = (
+                    exposure.deployment_id,
+                    exposure.ecosystem,
+                    exposure.package,
+                )
+                grouped.setdefault(package_key, []).append(
                     (
                         deployment.criticality * advisory.severity,
-                        deployment.deployment_id,
-                        advisory.advisory_id,
                         exposure,
                         advisory.exploited_day,
                         exposure.fix_by,
@@ -2215,10 +2220,17 @@ class Storage:
                 if exposure.ecosystem != "plain":
                     only_plain = False
 
-            ranked.sort(key=lambda item: (-item[0], item[1], item[2]))
-            self._plan_base_rank = tuple(ranked)
+            self._plan_base_packages = {
+                package_key: tuple(
+                    sorted(
+                        entries,
+                        key=lambda item: (-item[0], item[1].advisory_id),
+                    )
+                )
+                for package_key, entries in grouped.items()
+            }
             self._plan_only_plain = only_plain
-        return self._plan_base_rank
+        return self._plan_base_packages
 
     def _generate_plan_locked(self, day: int, slots: int) -> list[dict[str, str]]:
         if slots == 0:
@@ -2241,87 +2253,128 @@ class Storage:
                 for deployment_id, ecosystem, package, version in cached_upgrades
             ]
 
-        base_rank = self._plan_base_rank_locked()
-        ranked_groups = self._plan_rank_cache.get(plan_cache_key[1])
-        if ranked_groups is None:
-            groups: list[list[tuple[int, str, str, OpenExposure, Optional[int], int]]] = [
-                [],
-                [],
-                [],
-                [],
-            ]
-            for entry in base_rank:
-                _, _, _, _, exploited_day, fix_by = entry
-                exploited = exploited_day is not None and exploited_day <= day
-                overdue = day > fix_by
-                group_index = (2 if exploited else 0) + (1 if overdue else 0)
-                groups[group_index].append(entry)
-            ranked_groups = tuple(tuple(group) for group in groups)
+        base_packages = self._plan_base_packages_locked()
+        event_index = plan_cache_key[1]
+        package_candidates = self._plan_rank_cache.get(event_index)
+        if package_candidates is None:
+            grouped_candidates: dict[
+                tuple[str, str, str], list[list[_PlanCandidate]]
+            ] = {}
+            release_candidates_cache: dict[
+                tuple[str, str, str, str], tuple[str, ...]
+            ] = {}
+            for package_key, entries in base_packages.items():
+                for base_weight, exposure, exploited_day, fix_by in entries:
+                    exploited = exploited_day is not None and exploited_day <= day
+                    overdue = day > fix_by
+                    group_index = (2 if exploited else 0) + (1 if overdue else 0)
+                    advisory_id = exposure.advisory_id
+                    advisory = self._state.advisories[advisory_id]
+                    release_cache_key = (
+                        exposure.ecosystem,
+                        exposure.package,
+                        exposure.version,
+                        advisory_id,
+                    )
+                    candidate_versions = release_candidates_cache.get(release_cache_key)
+                    if candidate_versions is None:
+                        eligible_versions = []
+                        versions = self._state.releases_by_package.get(
+                            (exposure.ecosystem, exposure.package), []
+                        )
+                        for version in versions:
+                            if version_compare(version, exposure.version, exposure.ecosystem) <= 0:
+                                continue
+                            release = self._state.releases[
+                                (exposure.ecosystem, exposure.package, version)
+                            ]
+                            if release.day > day:
+                                continue
+                            if (exposure.ecosystem, exposure.package, version) in self._state.yanked_releases:
+                                continue
+                            if version_in_any_range(version, advisory.ranges, exposure.ecosystem):
+                                continue
+                            eligible_versions.append(version)
+                        candidate_versions = tuple(eligible_versions)
+                        release_candidates_cache[release_cache_key] = candidate_versions
+                    if not candidate_versions:
+                        continue
+
+                    package_groups = grouped_candidates.get(package_key)
+                    if package_groups is None:
+                        package_groups = [[], [], [], []]
+                        grouped_candidates[package_key] = package_groups
+                    package_groups[group_index].append(
+                        (base_weight, exposure, candidate_versions)
+                    )
+
+            package_candidates = {
+                package_key: tuple(tuple(group) for group in groups)
+                for package_key, groups in grouped_candidates.items()
+            }
             if len(self._plan_rank_cache) >= 8:
                 self._plan_rank_cache.pop(next(iter(self._plan_rank_cache)))
-            self._plan_rank_cache[plan_cache_key[1]] = ranked_groups
+            self._plan_rank_cache[event_index] = package_candidates
 
         def ranked_group(multiplier: int, entries):
-            for base_weight, deployment_id, advisory_id, exposure, _, _ in entries:
-                yield (-base_weight * multiplier, deployment_id, advisory_id, exposure)
-
-        ranked = merge(
-            *(
-                ranked_group(multiplier, entries)
-                for multiplier, entries in zip((1, 5, 10, 50), ranked_groups)
-                if entries
-            ),
-            key=lambda item: (item[0], item[1], item[2]),
-        )
+            for base_weight, exposure, candidate_versions in entries:
+                yield (
+                    -base_weight * multiplier,
+                    exposure.deployment_id,
+                    exposure.advisory_id,
+                    exposure,
+                    candidate_versions,
+                )
 
         upgrades: list[dict[str, str]] = []
         upgraded_packages: set[tuple[str, str, str]] = set()
         occupied_slots: set[tuple[str, ...]] = set()
-        release_candidates_cache: dict[tuple[str, str, str, str], tuple[str, ...]] = {}
         day_of_week = day % 7
         frozen_deployments = {
             freeze.deployment_id
             for freeze in self._state.freezes
             if freeze.from_day <= day <= freeze.until
         }
-
-        for _, deployment_id, _, exposure in ranked:
+        candidate_heap = []
+        heap_index = 0
+        for package_key, groups in package_candidates.items():
+            deployment_id, _, _ = package_key
             deployment = self._state.deployments[deployment_id]
             if day_of_week not in deployment.windows or deployment_id in frozen_deployments:
                 continue
-            package_key = (deployment_id, exposure.ecosystem, exposure.package)
+            package_ranked = merge(
+                *(
+                    ranked_group(multiplier, entries)
+                    for multiplier, entries in zip((1, 5, 10, 50), groups)
+                    if entries
+                ),
+                key=lambda item: (item[0], item[1], item[2]),
+            )
+            candidate = next(package_ranked, None)
+            if candidate is not None:
+                heappush(
+                    candidate_heap,
+                    (
+                        candidate[0],
+                        candidate[1],
+                        candidate[2],
+                        heap_index,
+                        package_key,
+                        package_ranked,
+                        candidate,
+                    ),
+                )
+                heap_index += 1
+
+        while candidate_heap:
+            _, deployment_id, _, _, package_key, package_ranked, candidate = heappop(
+                candidate_heap
+            )
             if package_key in upgraded_packages:
                 continue
+            _, _, _, exposure, candidate_versions = candidate
             if exposure.ecosystem == "plain" and len(occupied_slots) >= slots:
                 continue
-            advisory = self._state.advisories[exposure.advisory_id]
-            versions = self._state.releases_by_package.get(
-                (exposure.ecosystem, exposure.package), []
-            )
-            release_cache_key = (
-                exposure.ecosystem,
-                exposure.package,
-                exposure.version,
-                advisory.advisory_id,
-            )
-            candidate_versions = release_candidates_cache.get(release_cache_key)
-            if candidate_versions is None:
-                eligible_versions = []
-                for version in versions:
-                    if version_compare(version, exposure.version, exposure.ecosystem) <= 0:
-                        continue
-                    release = self._state.releases[
-                        (exposure.ecosystem, exposure.package, version)
-                    ]
-                    if release.day > day:
-                        continue
-                    if (exposure.ecosystem, exposure.package, version) in self._state.yanked_releases:
-                        continue
-                    if version_in_any_range(version, advisory.ranges, exposure.ecosystem):
-                        continue
-                    eligible_versions.append(version)
-                candidate_versions = tuple(eligible_versions)
-                release_candidates_cache[release_cache_key] = candidate_versions
 
             chosen: Optional[str] = None
             chosen_slot: Optional[tuple[str, ...]] = None
@@ -2338,7 +2391,23 @@ class Storage:
                 break
 
             if chosen is None or chosen_slot is None:
+                next_candidate = next(package_ranked, None)
+                if next_candidate is not None:
+                    heappush(
+                        candidate_heap,
+                        (
+                            next_candidate[0],
+                            next_candidate[1],
+                            next_candidate[2],
+                            heap_index,
+                            package_key,
+                            package_ranked,
+                            next_candidate,
+                        ),
+                    )
+                    heap_index += 1
                 continue
+
             upgrades.append(
                 {
                     "deployment_id": deployment_id,
