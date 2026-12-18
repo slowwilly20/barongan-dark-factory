@@ -2455,22 +2455,25 @@ class Storage:
         rank_event_index = bisect_right(self._plan_score_event_days_locked(), day)
         package_candidates = self._plan_rank_cache.get(rank_event_index)
         if package_candidates is None:
-            grouped_candidates: dict[
-                _PlanPackageSignature, _PlanPackageCandidates
-            ] = {}
-            for package_key, entries in base_packages.items():
-                signature = package_signatures[package_key]
-                if signature in grouped_candidates:
-                    continue
-                candidate_index = self._plan_candidate_index_cache.get(signature)
-                if candidate_index is None:
-                    candidate_index = self._plan_package_candidate_index_locked(
-                        signature, entries
-                    )
-                    self._plan_candidate_index_cache[signature] = candidate_index
-                grouped_candidates[signature] = candidate_index
+            if self._plan_rank_cache:
+                package_candidates = next(iter(self._plan_rank_cache.values()))
+            else:
+                grouped_candidates: dict[
+                    _PlanPackageSignature, _PlanPackageCandidates
+                ] = {}
+                for package_key, entries in base_packages.items():
+                    signature = package_signatures[package_key]
+                    if signature in grouped_candidates:
+                        continue
+                    candidate_index = self._plan_candidate_index_cache.get(signature)
+                    if candidate_index is None:
+                        candidate_index = self._plan_package_candidate_index_locked(
+                            signature, entries
+                        )
+                        self._plan_candidate_index_cache[signature] = candidate_index
+                    grouped_candidates[signature] = candidate_index
 
-            package_candidates = grouped_candidates
+                package_candidates = grouped_candidates
             if len(self._plan_rank_cache) >= 8:
                 self._plan_rank_cache.pop(next(iter(self._plan_rank_cache)))
             self._plan_rank_cache[rank_event_index] = package_candidates
