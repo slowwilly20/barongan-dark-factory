@@ -851,8 +851,10 @@ class Storage:
         self._lock = RLock()
         self._query_cache: Optional[dict[str, Any]] = None
         self._plan_event_days: Optional[tuple[int, ...]] = None
+        self._plan_score_event_days: Optional[tuple[int, ...]] = None
         self._plan_cache: dict[
-            tuple[int, int, int], tuple[tuple[str, str, str, str], ...]
+            tuple[int, int, int, frozenset[str]],
+            tuple[tuple[str, str, str, str], ...],
         ] = {}
         self._plan_rank_cache: dict[
             int, dict[_PlanPackageSignature, _PlanPackageCandidates]
@@ -1326,6 +1328,7 @@ class Storage:
         self._query_cache = None
         if invalidate_plan_cache:
             self._plan_event_days = None
+            self._plan_score_event_days = None
             self._plan_cache.clear()
             self._plan_rank_cache.clear()
             self._plan_release_cache.clear()
@@ -2202,11 +2205,21 @@ class Storage:
             event_days.update(
                 exposure.fix_by + 1 for exposure in self._state.open_exposures.values()
             )
-            for freeze in self._state.freezes:
-                event_days.add(freeze.from_day)
-                event_days.add(freeze.until + 1)
             self._plan_event_days = tuple(sorted(event_days))
         return self._plan_event_days
+
+    def _plan_score_event_days_locked(self) -> tuple[int, ...]:
+        if self._plan_score_event_days is None:
+            event_days = {
+                advisory.exploited_day
+                for advisory in self._state.advisories.values()
+                if advisory.exploited_day is not None
+            }
+            event_days.update(
+                exposure.fix_by + 1 for exposure in self._state.open_exposures.values()
+            )
+            self._plan_score_event_days = tuple(sorted(event_days))
+        return self._plan_score_event_days
 
     def _plan_base_packages_locked(
         self,
@@ -2274,10 +2287,16 @@ class Storage:
         if slots == 0:
             return []
 
+        frozen_deployments = frozenset(
+            freeze.deployment_id
+            for freeze in self._state.freezes
+            if freeze.from_day <= day <= freeze.until
+        )
         plan_cache_key = (
             day % 7,
             bisect_right(self._plan_event_days_locked(), day),
             slots,
+            frozen_deployments,
         )
         cached_upgrades = self._plan_cache.get(plan_cache_key)
         if cached_upgrades is not None:
@@ -2294,8 +2313,8 @@ class Storage:
         base_packages = self._plan_base_packages_locked()
         package_signatures = self._plan_package_signatures
         assert package_signatures is not None
-        event_index = plan_cache_key[1]
-        package_candidates = self._plan_rank_cache.get(event_index)
+        rank_event_index = bisect_right(self._plan_score_event_days_locked(), day)
+        package_candidates = self._plan_rank_cache.get(rank_event_index)
         if package_candidates is None:
             grouped_candidates: dict[
                 _PlanPackageSignature, _PlanPackageCandidates
@@ -2369,7 +2388,7 @@ class Storage:
                         if len(self._plan_release_cache) < 65536:
                             self._plan_release_cache[release_cache_key] = release_catalog
 
-                    release_versions, suffix_min_days, eligible_prefix_counts = (
+                    release_versions, _, eligible_prefix_counts = (
                         release_catalog
                     )
                     release_start_key = (ecosystem, package, exposure_version)
@@ -2399,10 +2418,7 @@ class Storage:
                         if len(self._plan_release_start_cache) < 65536:
                             self._plan_release_start_cache[release_start_key] = base_start
                     lower = eligible_prefix_counts[base_start]
-                    if (
-                        lower >= len(release_versions)
-                        or suffix_min_days[lower] > day
-                    ):
+                    if lower >= len(release_versions):
                         continue
                     groups[group_index].append((entry_index, lower, release_catalog))
 
@@ -2413,7 +2429,7 @@ class Storage:
             package_candidates = grouped_candidates
             if len(self._plan_rank_cache) >= 8:
                 self._plan_rank_cache.pop(next(iter(self._plan_rank_cache)))
-            self._plan_rank_cache[event_index] = package_candidates
+            self._plan_rank_cache[rank_event_index] = package_candidates
 
         def ranked_group(multiplier: int, entries, candidate_entries):
             for entry_index, candidate_start, release_catalog in candidate_entries:
@@ -2431,11 +2447,6 @@ class Storage:
         upgraded_packages: set[tuple[str, str, str]] = set()
         occupied_slots: set[tuple[str, ...]] = set()
         day_of_week = day % 7
-        frozen_deployments = {
-            freeze.deployment_id
-            for freeze in self._state.freezes
-            if freeze.from_day <= day <= freeze.until
-        }
         candidate_heap = []
         heap_index = 0
         for package_key, entries in base_packages.items():
