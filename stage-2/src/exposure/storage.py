@@ -29,6 +29,7 @@ from .models import (
     Freeze,
     Yank,
     compute_fix_by,
+    compute_weight,
     parse_version,
     validate_id,
     validate_idempotency_key,
