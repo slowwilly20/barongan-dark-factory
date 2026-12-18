@@ -46,17 +46,24 @@ _PlanPackageRanks = tuple[tuple[int, OpenExposure, Optional[int], int], ...]
 _PlanEligibleReleases = tuple[tuple[str, int], ...]
 _PlanReleaseCatalog = tuple[_PlanEligibleReleases, tuple[int, ...], tuple[int, ...]]
 _PlanCandidate = tuple[int, int, _PlanReleaseCatalog]
-_PlanCandidateBuckets = tuple[tuple[int, tuple[_PlanCandidate, ...]], ...]
-_PlanCandidateRankIndex = tuple[
-    _PlanCandidateBuckets,
-    tuple[int, ...],
-    tuple[Optional[_PlanCandidate], ...],
-    tuple[Optional[_PlanCandidate], ...],
-]
-_PlanPackageCandidates = tuple[_PlanCandidateRankIndex, _PlanCandidateRankIndex]
 _PlanPackageSignature = tuple[
     str, str, tuple[tuple[int, str, str, Optional[int], int], ...]
 ]
+
+
+@dataclass(frozen=True)
+class _PlanPackageCandidateIndex:
+    candidates: tuple[_PlanCandidate, ...]
+    all_mask: int
+    exploited_days: tuple[int, ...]
+    exploited_masks: tuple[int, ...]
+    fix_by_days: tuple[int, ...]
+    overdue_masks: tuple[int, ...]
+    release_days: tuple[int, ...]
+    release_masks: tuple[int, ...]
+
+
+_PlanPackageCandidates = _PlanPackageCandidateIndex
 LEGACY_EXPORT_KEYS = {
     "format",
     "digest",
@@ -866,6 +873,9 @@ class Storage:
         self._plan_rank_cache: dict[
             int, dict[_PlanPackageSignature, _PlanPackageCandidates]
         ] = {}
+        self._plan_candidate_index_cache: dict[
+            _PlanPackageSignature, _PlanPackageCandidateIndex
+        ] = {}
         self._plan_release_cache: dict[
             tuple[str, str, str], _PlanReleaseCatalog
         ] = {}
@@ -1338,6 +1348,7 @@ class Storage:
             self._plan_score_event_days = None
             self._plan_cache.clear()
             self._plan_rank_cache.clear()
+            self._plan_candidate_index_cache.clear()
             self._plan_release_cache.clear()
             self._plan_release_start_cache.clear()
             self._plan_base_packages = None
@@ -2287,6 +2298,130 @@ class Storage:
             self._plan_only_plain = only_plain
         return self._plan_base_packages
 
+    def _plan_package_candidate_index_locked(
+        self,
+        signature: _PlanPackageSignature,
+        entries: _PlanPackageRanks,
+    ) -> _PlanPackageCandidateIndex:
+        ecosystem, package, _ = signature
+        candidates: list[_PlanCandidate] = []
+        exploited_bits: dict[int, int] = {}
+        fix_by_bits: dict[int, int] = {}
+        release_bits: dict[int, int] = {}
+        uncached_release_catalogs: dict[
+            tuple[str, str, str], _PlanReleaseCatalog
+        ] = {}
+
+        for entry_index, (_, exposure, exploited_day, fix_by) in enumerate(entries):
+            release_cache_key = (ecosystem, package, exposure.advisory_id)
+            release_catalog = self._plan_release_cache.get(release_cache_key)
+            if release_catalog is None:
+                release_catalog = uncached_release_catalogs.get(release_cache_key)
+            if release_catalog is None:
+                advisory = self._state.advisories[exposure.advisory_id]
+                eligible_releases = []
+                eligible_prefix_counts = [0]
+                versions = self._state.releases_by_package.get(
+                    (ecosystem, package), []
+                )
+                for version in versions:
+                    is_eligible = (
+                        (ecosystem, package, version)
+                        not in self._state.yanked_releases
+                        and not version_in_any_range(
+                            version, advisory.ranges, ecosystem
+                        )
+                    )
+                    if is_eligible:
+                        release = self._state.releases[(ecosystem, package, version)]
+                        eligible_releases.append((version, release.day))
+                    eligible_prefix_counts.append(
+                        eligible_prefix_counts[-1] + is_eligible
+                    )
+
+                eligible_releases_tuple = tuple(eligible_releases)
+                suffix_min_days = [0] * len(eligible_releases_tuple)
+                earliest_day = 2**63 - 1
+                for release_index in range(len(eligible_releases_tuple) - 1, -1, -1):
+                    earliest_day = min(
+                        earliest_day,
+                        eligible_releases_tuple[release_index][1],
+                    )
+                    suffix_min_days[release_index] = earliest_day
+                release_catalog = (
+                    eligible_releases_tuple,
+                    tuple(suffix_min_days),
+                    tuple(eligible_prefix_counts),
+                )
+                uncached_release_catalogs[release_cache_key] = release_catalog
+                if len(self._plan_release_cache) < 65536:
+                    self._plan_release_cache[release_cache_key] = release_catalog
+
+            release_versions, suffix_min_days, eligible_prefix_counts = release_catalog
+            release_start_key = (ecosystem, package, exposure.version)
+            base_start = self._plan_release_start_cache.get(release_start_key)
+            if base_start is None:
+                base_versions = self._state.releases_by_package.get(
+                    (ecosystem, package), []
+                )
+                lower = 0
+                upper = len(base_versions)
+                while lower < upper:
+                    middle = (lower + upper) // 2
+                    if (
+                        version_compare(
+                            base_versions[middle], exposure.version, ecosystem
+                        )
+                        <= 0
+                    ):
+                        lower = middle + 1
+                    else:
+                        upper = middle
+                base_start = lower
+                if len(self._plan_release_start_cache) < 65536:
+                    self._plan_release_start_cache[release_start_key] = base_start
+
+            candidate_start = eligible_prefix_counts[base_start]
+            if candidate_start >= len(release_versions):
+                continue
+
+            bit = 1 << len(candidates)
+            candidates.append((entry_index, candidate_start, release_catalog))
+            if exploited_day is not None:
+                exploited_bits[exploited_day] = (
+                    exploited_bits.get(exploited_day, 0) | bit
+                )
+            fix_by_bits[fix_by] = fix_by_bits.get(fix_by, 0) | bit
+            earliest_release_day = suffix_min_days[candidate_start]
+            release_bits[earliest_release_day] = (
+                release_bits.get(earliest_release_day, 0) | bit
+            )
+
+        def cumulative_masks(
+            masks_by_day: dict[int, int],
+        ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+            days = tuple(sorted(masks_by_day))
+            masks = [0]
+            current_mask = 0
+            for event_day in days:
+                current_mask |= masks_by_day[event_day]
+                masks.append(current_mask)
+            return days, tuple(masks)
+
+        exploited_days, exploited_masks = cumulative_masks(exploited_bits)
+        fix_by_days, overdue_masks = cumulative_masks(fix_by_bits)
+        release_days, release_masks = cumulative_masks(release_bits)
+        return _PlanPackageCandidateIndex(
+            candidates=tuple(candidates),
+            all_mask=(1 << len(candidates)) - 1,
+            exploited_days=exploited_days,
+            exploited_masks=exploited_masks,
+            fix_by_days=fix_by_days,
+            overdue_masks=overdue_masks,
+            release_days=release_days,
+            release_masks=release_masks,
+        )
+
     def _generate_plan_locked(self, day: int, slots: int) -> list[dict[str, str]]:
         if slots == 0:
             return []
@@ -2323,176 +2458,31 @@ class Storage:
             grouped_candidates: dict[
                 _PlanPackageSignature, _PlanPackageCandidates
             ] = {}
-            uncached_release_catalogs: dict[
-                tuple[str, str, str], _PlanReleaseCatalog
-            ] = {}
-            for signature in set(package_signatures.values()):
-                ecosystem, package, entries = signature
-                groups: list[dict[int, list[_PlanCandidate]]] = [{}, {}]
-                group_profiles: list[dict[int, set[tuple[tuple[str, int], ...]]]] = [
-                    {},
-                    {},
-                ]
-                for entry_index, (
-                    base_weight,
-                    advisory_id,
-                    exposure_version,
-                    exploited_day,
-                    fix_by,
-                ) in enumerate(entries):
-                    exploited = exploited_day is not None and exploited_day <= day
-                    group_index = 1 if exploited else 0
-                    advisory = self._state.advisories[advisory_id]
-                    release_cache_key = (
-                        ecosystem,
-                        package,
-                        advisory_id,
+            for package_key, entries in base_packages.items():
+                signature = package_signatures[package_key]
+                if signature in grouped_candidates:
+                    continue
+                candidate_index = self._plan_candidate_index_cache.get(signature)
+                if candidate_index is None:
+                    candidate_index = self._plan_package_candidate_index_locked(
+                        signature, entries
                     )
-                    release_catalog = self._plan_release_cache.get(release_cache_key)
-                    if release_catalog is None:
-                        release_catalog = uncached_release_catalogs.get(
-                            release_cache_key
-                        )
-                    if release_catalog is None:
-                        eligible_releases = []
-                        eligible_prefix_counts = [0]
-                        versions = self._state.releases_by_package.get(
-                            (ecosystem, package), []
-                        )
-                        for version in versions:
-                            is_eligible = (
-                                (ecosystem, package, version)
-                                not in self._state.yanked_releases
-                                and not version_in_any_range(
-                                    version, advisory.ranges, ecosystem
-                                )
-                            )
-                            if is_eligible:
-                                release = self._state.releases[
-                                    (ecosystem, package, version)
-                                ]
-                                eligible_releases.append((version, release.day))
-                            eligible_prefix_counts.append(
-                                eligible_prefix_counts[-1] + is_eligible
-                            )
-                        eligible_releases_tuple = tuple(eligible_releases)
-                        suffix_min_days = [0] * len(eligible_releases_tuple)
-                        earliest_day = 2**63 - 1
-                        for release_index in range(
-                            len(eligible_releases_tuple) - 1, -1, -1
-                        ):
-                            earliest_day = min(
-                                earliest_day,
-                                eligible_releases_tuple[release_index][1],
-                            )
-                            suffix_min_days[release_index] = earliest_day
-                        release_catalog = (
-                            eligible_releases_tuple,
-                            tuple(suffix_min_days),
-                            tuple(eligible_prefix_counts),
-                        )
-                        uncached_release_catalogs[release_cache_key] = release_catalog
-                        if len(self._plan_release_cache) < 65536:
-                            self._plan_release_cache[release_cache_key] = release_catalog
-
-                    release_versions, _, eligible_prefix_counts = (
-                        release_catalog
-                    )
-                    release_start_key = (ecosystem, package, exposure_version)
-                    base_start = self._plan_release_start_cache.get(
-                        release_start_key
-                    )
-                    if base_start is None:
-                        base_versions = self._state.releases_by_package.get(
-                            (ecosystem, package), []
-                        )
-                        lower = 0
-                        upper = len(base_versions)
-                        while lower < upper:
-                            middle = (lower + upper) // 2
-                            if (
-                                version_compare(
-                                    base_versions[middle],
-                                    exposure_version,
-                                    ecosystem,
-                                )
-                                <= 0
-                            ):
-                                lower = middle + 1
-                            else:
-                                upper = middle
-                        base_start = lower
-                        if len(self._plan_release_start_cache) < 65536:
-                            self._plan_release_start_cache[release_start_key] = base_start
-                    lower = eligible_prefix_counts[base_start]
-                    if lower >= len(release_versions):
-                        continue
-                    release_profile = release_versions[lower:]
-                    seen_profiles = group_profiles[group_index].setdefault(
-                        fix_by, set()
-                    )
-                    if release_profile in seen_profiles:
-                        continue
-                    seen_profiles.add(release_profile)
-                    groups[group_index].setdefault(fix_by, []).append(
-                        (entry_index, lower, release_catalog)
-                    )
-
-                candidate_groups = []
-                for group in groups:
-                    deadline_buckets = tuple(
-                        (fix_by, tuple(candidate_entries))
-                        for fix_by, candidate_entries in sorted(group.items())
-                    )
-                    deadline_days = tuple(
-                        fix_by for fix_by, _ in deadline_buckets
-                    )
-
-                    def candidate_order(candidate):
-                        entry_index = candidate[0]
-                        return (-entries[entry_index][0], entries[entry_index][1])
-
-                    prefix_best = []
-                    best_candidate = None
-                    for _, candidate_entries in deadline_buckets:
-                        candidate = candidate_entries[0]
-                        if (
-                            best_candidate is None
-                            or candidate_order(candidate)
-                            < candidate_order(best_candidate)
-                        ):
-                            best_candidate = candidate
-                        prefix_best.append(best_candidate)
-
-                    suffix_best = [None] * len(deadline_buckets)
-                    best_candidate = None
-                    for index in range(len(deadline_buckets) - 1, -1, -1):
-                        candidate = deadline_buckets[index][1][0]
-                        if (
-                            best_candidate is None
-                            or candidate_order(candidate)
-                            < candidate_order(best_candidate)
-                        ):
-                            best_candidate = candidate
-                        suffix_best[index] = best_candidate
-
-                    candidate_groups.append(
-                        (
-                            deadline_buckets,
-                            deadline_days,
-                            tuple(prefix_best),
-                            tuple(suffix_best),
-                        )
-                    )
-                grouped_candidates[signature] = tuple(candidate_groups)
+                    self._plan_candidate_index_cache[signature] = candidate_index
+                grouped_candidates[signature] = candidate_index
 
             package_candidates = grouped_candidates
             if len(self._plan_rank_cache) >= 8:
                 self._plan_rank_cache.pop(next(iter(self._plan_rank_cache)))
             self._plan_rank_cache[rank_event_index] = package_candidates
 
-        def ranked_group(multiplier: int, entries, candidate_entries):
-            for entry_index, candidate_start, release_catalog in candidate_entries:
+        def ranked_group(multiplier: int, entries, candidate_index, mask):
+            while mask:
+                bit = mask & -mask
+                mask ^= bit
+                candidate_position = bit.bit_length() - 1
+                entry_index, candidate_start, release_catalog = (
+                    candidate_index.candidates[candidate_position]
+                )
                 base_weight, exposure, _, _ = entries[entry_index]
                 yield (
                     -base_weight * multiplier,
@@ -2503,22 +2493,44 @@ class Storage:
                     release_catalog,
                 )
 
-        def ranked_package(first_candidate, entries, groups, day):
-            yield first_candidate
-            ranked_groups = []
-            for exploited, (deadline_groups, _, _, _) in enumerate(groups):
-                for fix_by, candidate_entries in deadline_groups:
-                    overdue = day > fix_by
-                    multiplier = (10 if exploited else 1) * (5 if overdue else 1)
-                    ranked_groups.append(
-                        ranked_group(multiplier, entries, candidate_entries)
-                    )
-            package_candidates = merge(
+        def ranked_package(entries, candidate_index, day):
+            exploited_mask = candidate_index.exploited_masks[
+                bisect_right(candidate_index.exploited_days, day)
+            ]
+            overdue_mask = candidate_index.overdue_masks[
+                bisect_left(candidate_index.fix_by_days, day)
+            ]
+            release_mask = candidate_index.release_masks[
+                bisect_right(candidate_index.release_days, day)
+            ]
+            not_exploited_mask = candidate_index.all_mask ^ exploited_mask
+            not_overdue_mask = candidate_index.all_mask ^ overdue_mask
+            ranked_groups = [
+                ranked_group(multiplier, entries, candidate_index, mask)
+                for multiplier, mask in (
+                    (
+                        1,
+                        not_exploited_mask & not_overdue_mask & release_mask,
+                    ),
+                    (
+                        5,
+                        not_exploited_mask & overdue_mask & release_mask,
+                    ),
+                    (
+                        10,
+                        exploited_mask & not_overdue_mask & release_mask,
+                    ),
+                    (
+                        50,
+                        exploited_mask & overdue_mask & release_mask,
+                    ),
+                )
+                if mask
+            ]
+            return merge(
                 *ranked_groups,
                 key=lambda item: (item[0], item[1], item[2]),
             )
-            next(package_candidates, None)
-            yield from package_candidates
 
         upgrades: list[dict[str, str]] = []
         upgraded_packages: set[tuple[str, str, str]] = set()
@@ -2531,47 +2543,11 @@ class Storage:
             deployment = self._state.deployments[deployment_id]
             if day_of_week not in deployment.windows or deployment_id in frozen_deployments:
                 continue
-            groups = package_candidates[package_signatures[package_key]]
-            first_candidates = []
-            for exploited, (
-                deadline_groups,
-                deadline_days,
-                prefix_best,
-                suffix_best,
-            ) in enumerate(groups):
-                boundary = bisect_left(deadline_days, day)
-                overdue_candidate = prefix_best[boundary - 1] if boundary else None
-                current_candidate = (
-                    suffix_best[boundary]
-                    if boundary < len(suffix_best)
-                    else None
-                )
-                for candidate, overdue in (
-                    (overdue_candidate, True),
-                    (current_candidate, False),
-                ):
-                    if candidate is None:
-                        continue
-                    entry_index, candidate_start, release_catalog = candidate
-                    base_weight, exposure, _, _ = entries[entry_index]
-                    multiplier = (10 if exploited else 1) * (5 if overdue else 1)
-                    first_candidates.append(
-                        (
-                            -base_weight * multiplier,
-                            exposure.deployment_id,
-                            exposure.advisory_id,
-                            exposure,
-                            candidate_start,
-                            release_catalog,
-                        )
-                    )
-            candidate = min(
-                first_candidates,
-                key=lambda item: (item[0], item[1], item[2]),
-                default=None,
+            package_ranked = ranked_package(
+                entries, package_candidates[package_signatures[package_key]], day
             )
+            candidate = next(package_ranked, None)
             if candidate is not None:
-                package_ranked = ranked_package(candidate, entries, groups, day)
                 heappush(
                     candidate_heap,
                     (
