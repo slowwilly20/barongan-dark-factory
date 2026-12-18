@@ -42,9 +42,13 @@ from .models import (
 
 LEGACY_EXPORT_FORMAT = "exposure-stage1-v1"
 EXPORT_FORMAT = "exposure-stage2-v1"
-_PlanCandidate = tuple[int, OpenExposure, tuple[str, ...]]
+_PlanCandidate = tuple[int, tuple[str, ...]]
 _PlanPackageCandidates = tuple[tuple[_PlanCandidate, ...], ...]
 _PlanPackageRanks = tuple[tuple[int, OpenExposure, Optional[int], int], ...]
+_PlanEligibleReleases = tuple[tuple[int, str], ...]
+_PlanPackageSignature = tuple[
+    str, str, tuple[tuple[int, str, str, Optional[int], int], ...]
+]
 LEGACY_EXPORT_KEYS = {
     "format",
     "digest",
@@ -850,10 +854,16 @@ class Storage:
             tuple[int, int, int], tuple[tuple[str, str, str, str], ...]
         ] = {}
         self._plan_rank_cache: dict[
-            int, dict[tuple[str, str, str], _PlanPackageCandidates]
+            int, dict[_PlanPackageSignature, _PlanPackageCandidates]
+        ] = {}
+        self._plan_release_cache: dict[
+            tuple[str, str, str, str], _PlanEligibleReleases
         ] = {}
         self._plan_base_packages: Optional[
             dict[tuple[str, str, str], _PlanPackageRanks]
+        ] = None
+        self._plan_package_signatures: Optional[
+            dict[tuple[str, str, str], _PlanPackageSignature]
         ] = None
         self._plan_only_plain = True
         self._conn = sqlite3.connect(
@@ -1316,7 +1326,9 @@ class Storage:
             self._plan_event_days = None
             self._plan_cache.clear()
             self._plan_rank_cache.clear()
+            self._plan_release_cache.clear()
             self._plan_base_packages = None
+            self._plan_package_signatures = None
             self._plan_only_plain = True
 
     def _rollback(self) -> None:
@@ -2229,6 +2241,29 @@ class Storage:
                 )
                 for package_key, entries in grouped.items()
             }
+            signature_intern: dict[_PlanPackageSignature, _PlanPackageSignature] = {}
+            package_signatures: dict[
+                tuple[str, str, str], _PlanPackageSignature
+            ] = {}
+            for package_key, entries in self._plan_base_packages.items():
+                signature: _PlanPackageSignature = (
+                    package_key[1],
+                    package_key[2],
+                    tuple(
+                        (
+                            base_weight,
+                            exposure.advisory_id,
+                            exposure.version,
+                            exploited_day,
+                            fix_by,
+                        )
+                        for base_weight, exposure, exploited_day, fix_by in entries
+                    ),
+                )
+                package_signatures[package_key] = signature_intern.setdefault(
+                    signature, signature
+                )
+            self._plan_package_signatures = package_signatures
             self._plan_only_plain = only_plain
         return self._plan_base_packages
 
@@ -2254,70 +2289,77 @@ class Storage:
             ]
 
         base_packages = self._plan_base_packages_locked()
+        package_signatures = self._plan_package_signatures
+        assert package_signatures is not None
         event_index = plan_cache_key[1]
         package_candidates = self._plan_rank_cache.get(event_index)
         if package_candidates is None:
             grouped_candidates: dict[
-                tuple[str, str, str], list[list[_PlanCandidate]]
+                _PlanPackageSignature, _PlanPackageCandidates
             ] = {}
-            release_candidates_cache: dict[
-                tuple[str, str, str, str], tuple[str, ...]
-            ] = {}
-            for package_key, entries in base_packages.items():
-                for base_weight, exposure, exploited_day, fix_by in entries:
+            for signature in set(package_signatures.values()):
+                ecosystem, package, entries = signature
+                groups: list[list[_PlanCandidate]] = [[], [], [], []]
+                for entry_index, (
+                    base_weight,
+                    advisory_id,
+                    exposure_version,
+                    exploited_day,
+                    fix_by,
+                ) in enumerate(entries):
                     exploited = exploited_day is not None and exploited_day <= day
                     overdue = day > fix_by
                     group_index = (2 if exploited else 0) + (1 if overdue else 0)
-                    advisory_id = exposure.advisory_id
                     advisory = self._state.advisories[advisory_id]
                     release_cache_key = (
-                        exposure.ecosystem,
-                        exposure.package,
-                        exposure.version,
+                        ecosystem,
+                        package,
+                        exposure_version,
                         advisory_id,
                     )
-                    candidate_versions = release_candidates_cache.get(release_cache_key)
-                    if candidate_versions is None:
-                        eligible_versions = []
+                    eligible_releases = self._plan_release_cache.get(
+                        release_cache_key
+                    )
+                    if eligible_releases is None:
+                        eligible_releases_list = []
                         versions = self._state.releases_by_package.get(
-                            (exposure.ecosystem, exposure.package), []
+                            (ecosystem, package), []
                         )
                         for version in versions:
-                            if version_compare(version, exposure.version, exposure.ecosystem) <= 0:
+                            if version_compare(version, exposure_version, ecosystem) <= 0:
                                 continue
                             release = self._state.releases[
-                                (exposure.ecosystem, exposure.package, version)
+                                (ecosystem, package, version)
                             ]
-                            if release.day > day:
+                            if (ecosystem, package, version) in self._state.yanked_releases:
                                 continue
-                            if (exposure.ecosystem, exposure.package, version) in self._state.yanked_releases:
+                            if version_in_any_range(version, advisory.ranges, ecosystem):
                                 continue
-                            if version_in_any_range(version, advisory.ranges, exposure.ecosystem):
-                                continue
-                            eligible_versions.append(version)
-                        candidate_versions = tuple(eligible_versions)
-                        release_candidates_cache[release_cache_key] = candidate_versions
+                            eligible_releases_list.append((release.day, version))
+                        eligible_releases = tuple(eligible_releases_list)
+                        if len(self._plan_release_cache) < 65536:
+                            self._plan_release_cache[release_cache_key] = eligible_releases
+                    candidate_versions = tuple(
+                        version
+                        for release_day, version in eligible_releases
+                        if release_day <= day
+                    )
                     if not candidate_versions:
                         continue
+                    groups[group_index].append((entry_index, candidate_versions))
 
-                    package_groups = grouped_candidates.get(package_key)
-                    if package_groups is None:
-                        package_groups = [[], [], [], []]
-                        grouped_candidates[package_key] = package_groups
-                    package_groups[group_index].append(
-                        (base_weight, exposure, candidate_versions)
-                    )
+                grouped_candidates[signature] = tuple(
+                    tuple(group) for group in groups
+                )
 
-            package_candidates = {
-                package_key: tuple(tuple(group) for group in groups)
-                for package_key, groups in grouped_candidates.items()
-            }
+            package_candidates = grouped_candidates
             if len(self._plan_rank_cache) >= 8:
                 self._plan_rank_cache.pop(next(iter(self._plan_rank_cache)))
             self._plan_rank_cache[event_index] = package_candidates
 
-        def ranked_group(multiplier: int, entries):
-            for base_weight, exposure, candidate_versions in entries:
+        def ranked_group(multiplier: int, entries, candidate_entries):
+            for entry_index, candidate_versions in candidate_entries:
+                base_weight, exposure, _, _ = entries[entry_index]
                 yield (
                     -base_weight * multiplier,
                     exposure.deployment_id,
@@ -2337,16 +2379,17 @@ class Storage:
         }
         candidate_heap = []
         heap_index = 0
-        for package_key, groups in package_candidates.items():
+        for package_key, entries in base_packages.items():
             deployment_id, _, _ = package_key
             deployment = self._state.deployments[deployment_id]
             if day_of_week not in deployment.windows or deployment_id in frozen_deployments:
                 continue
+            groups = package_candidates[package_signatures[package_key]]
             package_ranked = merge(
                 *(
-                    ranked_group(multiplier, entries)
-                    for multiplier, entries in zip((1, 5, 10, 50), groups)
-                    if entries
+                    ranked_group(multiplier, entries, group_entries)
+                    for multiplier, group_entries in zip((1, 5, 10, 50), groups)
+                    if group_entries
                 ),
                 key=lambda item: (item[0], item[1], item[2]),
             )
