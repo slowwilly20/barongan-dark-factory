@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from copy import deepcopy
 from functools import cmp_to_key
+from heapq import merge
 import hashlib
 import hmac
 import json
@@ -28,7 +29,6 @@ from .models import (
     Freeze,
     Yank,
     compute_fix_by,
-    compute_weight,
     parse_version,
     validate_id,
     validate_idempotency_key,
@@ -845,9 +845,13 @@ class Storage:
         self._plan_cache: dict[
             tuple[int, int, int], tuple[tuple[str, str, str, str], ...]
         ] = {}
-        self._plan_rank_cache: dict[
-            int, tuple[tuple[int, str, str, OpenExposure], ...]
-        ] = {}
+        self._plan_base_rank: Optional[
+            tuple[tuple[int, str, str, OpenExposure, Optional[int], int], ...]
+        ] = None
+        self._plan_score_bounds: Optional[
+            tuple[tuple[Optional[int], int, int], ...]
+        ] = None
+        self._plan_only_plain = True
         self._conn = sqlite3.connect(
             self._db_path,
             check_same_thread=False,
@@ -1307,7 +1311,9 @@ class Storage:
         if invalidate_plan_cache:
             self._plan_event_days = None
             self._plan_cache.clear()
-            self._plan_rank_cache.clear()
+            self._plan_base_rank = None
+            self._plan_score_bounds = None
+            self._plan_only_plain = True
 
     def _rollback(self) -> None:
         try:
@@ -2183,6 +2189,44 @@ class Storage:
             self._plan_event_days = tuple(sorted(event_days))
         return self._plan_event_days
 
+    def _plan_base_rank_locked(
+        self,
+    ) -> tuple[tuple[int, str, str, OpenExposure, Optional[int], int], ...]:
+        if self._plan_base_rank is None:
+            ranked = []
+            score_bounds: dict[Optional[int], list[int]] = {}
+            only_plain = True
+            for exposure in self._state.open_exposures.values():
+                deployment = self._state.deployments[exposure.deployment_id]
+                advisory = self._state.advisories[exposure.advisory_id]
+                ranked.append(
+                    (
+                        deployment.criticality * advisory.severity,
+                        deployment.deployment_id,
+                        advisory.advisory_id,
+                        exposure,
+                        advisory.exploited_day,
+                        exposure.fix_by,
+                    )
+                )
+                bounds = score_bounds.get(advisory.exploited_day)
+                if bounds is None:
+                    score_bounds[advisory.exploited_day] = [exposure.fix_by, exposure.fix_by]
+                else:
+                    bounds[0] = min(bounds[0], exposure.fix_by)
+                    bounds[1] = max(bounds[1], exposure.fix_by)
+                if exposure.ecosystem != "plain":
+                    only_plain = False
+
+            ranked.sort(key=lambda item: (-item[0], item[1], item[2]))
+            self._plan_base_rank = tuple(ranked)
+            self._plan_score_bounds = tuple(
+                (exploited_day, bounds[0], bounds[1])
+                for exploited_day, bounds in score_bounds.items()
+            )
+            self._plan_only_plain = only_plain
+        return self._plan_base_rank
+
     def _generate_plan_locked(self, day: int, slots: int) -> list[dict[str, str]]:
         if slots == 0:
             return []
@@ -2204,23 +2248,30 @@ class Storage:
                 for deployment_id, ecosystem, package, version in cached_upgrades
             ]
 
-        ranking_cache_key = plan_cache_key[1]
-        ranked = self._plan_rank_cache.get(ranking_cache_key)
-        if ranked is None:
-            ranked_list: list[tuple[int, str, str, OpenExposure]] = []
-            for exposure in self._state.open_exposures.values():
-                deployment = self._state.deployments[exposure.deployment_id]
-                advisory = self._state.advisories[exposure.advisory_id]
-                exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
-                overdue = day > exposure.fix_by
-                weight = compute_weight(deployment.criticality, advisory.severity, exploited, overdue)
-                ranked_list.append((-weight, deployment.deployment_id, advisory.advisory_id, exposure))
+        base_rank = self._plan_base_rank_locked()
+        score_flags: set[tuple[bool, bool]] = set()
+        for exploited_day, min_fix_by, max_fix_by in self._plan_score_bounds or ():
+            exploited = exploited_day is not None and exploited_day <= day
+            if min_fix_by < day:
+                score_flags.add((exploited, True))
+            if max_fix_by >= day:
+                score_flags.add((exploited, False))
 
-            ranked_list.sort(key=lambda item: (item[0], item[1], item[2]))
-            ranked = tuple(ranked_list)
-            if len(self._plan_rank_cache) >= 8:
-                self._plan_rank_cache.pop(next(iter(self._plan_rank_cache)))
-            self._plan_rank_cache[ranking_cache_key] = ranked
+        def ranked_group(exploited_flag: bool, overdue_flag: bool):
+            multiplier = (10 if exploited_flag else 1) * (5 if overdue_flag else 1)
+            for base_weight, deployment_id, advisory_id, exposure, exploited_day, fix_by in base_rank:
+                exploited = exploited_day is not None and exploited_day <= day
+                overdue = day > fix_by
+                if exploited == exploited_flag and overdue == overdue_flag:
+                    yield (-base_weight * multiplier, deployment_id, advisory_id, exposure)
+
+        ranked_groups = [
+            ranked_group(exploited_flag, overdue_flag)
+            for exploited_flag in (False, True)
+            for overdue_flag in (False, True)
+            if (exploited_flag, overdue_flag) in score_flags
+        ]
+        ranked = merge(*ranked_groups, key=lambda item: (item[0], item[1], item[2]))
 
         upgrades: list[dict[str, str]] = []
         upgraded_packages: set[tuple[str, str, str]] = set()
@@ -2297,6 +2348,8 @@ class Storage:
             )
             occupied_slots.add(chosen_slot)
             upgraded_packages.add(package_key)
+            if self._plan_only_plain and len(occupied_slots) >= slots:
+                break
 
         if len(self._plan_cache) >= 32:
             self._plan_cache.clear()
