@@ -42,10 +42,11 @@ from .models import (
 
 LEGACY_EXPORT_FORMAT = "exposure-stage1-v1"
 EXPORT_FORMAT = "exposure-stage2-v1"
-_PlanCandidate = tuple[int, tuple[str, ...]]
-_PlanPackageCandidates = tuple[tuple[_PlanCandidate, ...], ...]
 _PlanPackageRanks = tuple[tuple[int, OpenExposure, Optional[int], int], ...]
-_PlanEligibleReleases = tuple[tuple[int, str], ...]
+_PlanEligibleReleases = tuple[tuple[str, int], ...]
+_PlanReleaseCatalog = tuple[_PlanEligibleReleases, tuple[int, ...], tuple[int, ...]]
+_PlanCandidate = tuple[int, int, _PlanReleaseCatalog]
+_PlanPackageCandidates = tuple[tuple[_PlanCandidate, ...], ...]
 _PlanPackageSignature = tuple[
     str, str, tuple[tuple[int, str, str, Optional[int], int], ...]
 ]
@@ -857,8 +858,9 @@ class Storage:
             int, dict[_PlanPackageSignature, _PlanPackageCandidates]
         ] = {}
         self._plan_release_cache: dict[
-            tuple[str, str, str, str], _PlanEligibleReleases
+            tuple[str, str, str], _PlanReleaseCatalog
         ] = {}
+        self._plan_release_start_cache: dict[tuple[str, str, str], int] = {}
         self._plan_base_packages: Optional[
             dict[tuple[str, str, str], _PlanPackageRanks]
         ] = None
@@ -1327,6 +1329,7 @@ class Storage:
             self._plan_cache.clear()
             self._plan_rank_cache.clear()
             self._plan_release_cache.clear()
+            self._plan_release_start_cache.clear()
             self._plan_base_packages = None
             self._plan_package_signatures = None
             self._plan_only_plain = True
@@ -2297,6 +2300,9 @@ class Storage:
             grouped_candidates: dict[
                 _PlanPackageSignature, _PlanPackageCandidates
             ] = {}
+            uncached_release_catalogs: dict[
+                tuple[str, str, str], _PlanReleaseCatalog
+            ] = {}
             for signature in set(package_signatures.values()):
                 ecosystem, package, entries = signature
                 groups: list[list[_PlanCandidate]] = [[], [], [], []]
@@ -2314,39 +2320,91 @@ class Storage:
                     release_cache_key = (
                         ecosystem,
                         package,
-                        exposure_version,
                         advisory_id,
                     )
-                    eligible_releases = self._plan_release_cache.get(
-                        release_cache_key
-                    )
-                    if eligible_releases is None:
-                        eligible_releases_list = []
+                    release_catalog = self._plan_release_cache.get(release_cache_key)
+                    if release_catalog is None:
+                        release_catalog = uncached_release_catalogs.get(
+                            release_cache_key
+                        )
+                    if release_catalog is None:
+                        eligible_releases = []
+                        eligible_prefix_counts = [0]
                         versions = self._state.releases_by_package.get(
                             (ecosystem, package), []
                         )
                         for version in versions:
-                            if version_compare(version, exposure_version, ecosystem) <= 0:
-                                continue
-                            release = self._state.releases[
+                            is_eligible = (
                                 (ecosystem, package, version)
-                            ]
-                            if (ecosystem, package, version) in self._state.yanked_releases:
-                                continue
-                            if version_in_any_range(version, advisory.ranges, ecosystem):
-                                continue
-                            eligible_releases_list.append((release.day, version))
-                        eligible_releases = tuple(eligible_releases_list)
+                                not in self._state.yanked_releases
+                                and not version_in_any_range(
+                                    version, advisory.ranges, ecosystem
+                                )
+                            )
+                            if is_eligible:
+                                release = self._state.releases[
+                                    (ecosystem, package, version)
+                                ]
+                                eligible_releases.append((version, release.day))
+                            eligible_prefix_counts.append(
+                                eligible_prefix_counts[-1] + is_eligible
+                            )
+                        eligible_releases_tuple = tuple(eligible_releases)
+                        suffix_min_days = [0] * len(eligible_releases_tuple)
+                        earliest_day = 2**63 - 1
+                        for release_index in range(
+                            len(eligible_releases_tuple) - 1, -1, -1
+                        ):
+                            earliest_day = min(
+                                earliest_day,
+                                eligible_releases_tuple[release_index][1],
+                            )
+                            suffix_min_days[release_index] = earliest_day
+                        release_catalog = (
+                            eligible_releases_tuple,
+                            tuple(suffix_min_days),
+                            tuple(eligible_prefix_counts),
+                        )
+                        uncached_release_catalogs[release_cache_key] = release_catalog
                         if len(self._plan_release_cache) < 65536:
-                            self._plan_release_cache[release_cache_key] = eligible_releases
-                    candidate_versions = tuple(
-                        version
-                        for release_day, version in eligible_releases
-                        if release_day <= day
+                            self._plan_release_cache[release_cache_key] = release_catalog
+
+                    release_versions, suffix_min_days, eligible_prefix_counts = (
+                        release_catalog
                     )
-                    if not candidate_versions:
+                    release_start_key = (ecosystem, package, exposure_version)
+                    base_start = self._plan_release_start_cache.get(
+                        release_start_key
+                    )
+                    if base_start is None:
+                        base_versions = self._state.releases_by_package.get(
+                            (ecosystem, package), []
+                        )
+                        lower = 0
+                        upper = len(base_versions)
+                        while lower < upper:
+                            middle = (lower + upper) // 2
+                            if (
+                                version_compare(
+                                    base_versions[middle],
+                                    exposure_version,
+                                    ecosystem,
+                                )
+                                <= 0
+                            ):
+                                lower = middle + 1
+                            else:
+                                upper = middle
+                        base_start = lower
+                        if len(self._plan_release_start_cache) < 65536:
+                            self._plan_release_start_cache[release_start_key] = base_start
+                    lower = eligible_prefix_counts[base_start]
+                    if (
+                        lower >= len(release_versions)
+                        or suffix_min_days[lower] > day
+                    ):
                         continue
-                    groups[group_index].append((entry_index, candidate_versions))
+                    groups[group_index].append((entry_index, lower, release_catalog))
 
                 grouped_candidates[signature] = tuple(
                     tuple(group) for group in groups
@@ -2358,14 +2416,15 @@ class Storage:
             self._plan_rank_cache[event_index] = package_candidates
 
         def ranked_group(multiplier: int, entries, candidate_entries):
-            for entry_index, candidate_versions in candidate_entries:
+            for entry_index, candidate_start, release_catalog in candidate_entries:
                 base_weight, exposure, _, _ = entries[entry_index]
                 yield (
                     -base_weight * multiplier,
                     exposure.deployment_id,
                     exposure.advisory_id,
                     exposure,
-                    candidate_versions,
+                    candidate_start,
+                    release_catalog,
                 )
 
         upgrades: list[dict[str, str]] = []
@@ -2415,13 +2474,17 @@ class Storage:
             )
             if package_key in upgraded_packages:
                 continue
-            _, _, _, exposure, candidate_versions = candidate
+            _, _, _, exposure, candidate_start, release_catalog = candidate
             if exposure.ecosystem == "plain" and len(occupied_slots) >= slots:
                 continue
 
             chosen: Optional[str] = None
             chosen_slot: Optional[tuple[str, ...]] = None
-            for version in candidate_versions:
+            release_versions = release_catalog[0]
+            for release_index in range(candidate_start, len(release_versions)):
+                version, release_day = release_versions[release_index]
+                if release_day > day:
+                    continue
                 slot = (
                     ("plain", deployment_id, exposure.package)
                     if exposure.ecosystem == "plain"
