@@ -1,7 +1,7 @@
 """Crash-safe SQLite-backed storage layer for the Exposure service."""
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from copy import deepcopy
 from functools import cmp_to_key
 from heapq import heappop, heappush, merge
@@ -47,7 +47,13 @@ _PlanEligibleReleases = tuple[tuple[str, int], ...]
 _PlanReleaseCatalog = tuple[_PlanEligibleReleases, tuple[int, ...], tuple[int, ...]]
 _PlanCandidate = tuple[int, int, _PlanReleaseCatalog]
 _PlanCandidateBuckets = tuple[tuple[int, tuple[_PlanCandidate, ...]], ...]
-_PlanPackageCandidates = tuple[_PlanCandidateBuckets, _PlanCandidateBuckets]
+_PlanCandidateRankIndex = tuple[
+    _PlanCandidateBuckets,
+    tuple[int, ...],
+    tuple[Optional[_PlanCandidate], ...],
+    tuple[Optional[_PlanCandidate], ...],
+]
+_PlanPackageCandidates = tuple[_PlanCandidateRankIndex, _PlanCandidateRankIndex]
 _PlanPackageSignature = tuple[
     str, str, tuple[tuple[int, str, str, Optional[int], int], ...]
 ]
@@ -2421,13 +2427,53 @@ class Storage:
                         (entry_index, lower, release_catalog)
                     )
 
-                grouped_candidates[signature] = tuple(
-                    tuple(
+                candidate_groups = []
+                for group in groups:
+                    deadline_buckets = tuple(
                         (fix_by, tuple(candidate_entries))
                         for fix_by, candidate_entries in sorted(group.items())
                     )
-                    for group in groups
-                )
+                    deadline_days = tuple(
+                        fix_by for fix_by, _ in deadline_buckets
+                    )
+
+                    def candidate_order(candidate):
+                        entry_index = candidate[0]
+                        return (-entries[entry_index][0], entries[entry_index][1])
+
+                    prefix_best = []
+                    best_candidate = None
+                    for _, candidate_entries in deadline_buckets:
+                        candidate = candidate_entries[0]
+                        if (
+                            best_candidate is None
+                            or candidate_order(candidate)
+                            < candidate_order(best_candidate)
+                        ):
+                            best_candidate = candidate
+                        prefix_best.append(best_candidate)
+
+                    suffix_best = [None] * len(deadline_buckets)
+                    best_candidate = None
+                    for index in range(len(deadline_buckets) - 1, -1, -1):
+                        candidate = deadline_buckets[index][1][0]
+                        if (
+                            best_candidate is None
+                            or candidate_order(candidate)
+                            < candidate_order(best_candidate)
+                        ):
+                            best_candidate = candidate
+                        suffix_best[index] = best_candidate
+
+                    candidate_groups.append(
+                        (
+                            deadline_buckets,
+                            deadline_days,
+                            tuple(prefix_best),
+                            tuple(suffix_best),
+                        )
+                    )
+                grouped_candidates[signature] = tuple(candidate_groups)
 
             package_candidates = grouped_candidates
             if len(self._plan_rank_cache) >= 8:
@@ -2446,6 +2492,23 @@ class Storage:
                     release_catalog,
                 )
 
+        def ranked_package(first_candidate, entries, groups, day):
+            yield first_candidate
+            ranked_groups = []
+            for exploited, (deadline_groups, _, _, _) in enumerate(groups):
+                for fix_by, candidate_entries in deadline_groups:
+                    overdue = day > fix_by
+                    multiplier = (10 if exploited else 1) * (5 if overdue else 1)
+                    ranked_groups.append(
+                        ranked_group(multiplier, entries, candidate_entries)
+                    )
+            package_candidates = merge(
+                *ranked_groups,
+                key=lambda item: (item[0], item[1], item[2]),
+            )
+            next(package_candidates, None)
+            yield from package_candidates
+
         upgrades: list[dict[str, str]] = []
         upgraded_packages: set[tuple[str, str, str]] = set()
         occupied_slots: set[tuple[str, ...]] = set()
@@ -2458,20 +2521,46 @@ class Storage:
             if day_of_week not in deployment.windows or deployment_id in frozen_deployments:
                 continue
             groups = package_candidates[package_signatures[package_key]]
-            ranked_groups = []
-            for exploited, deadline_groups in enumerate(groups):
-                for fix_by, candidate_entries in deadline_groups:
-                    overdue = day > fix_by
+            first_candidates = []
+            for exploited, (
+                deadline_groups,
+                deadline_days,
+                prefix_best,
+                suffix_best,
+            ) in enumerate(groups):
+                boundary = bisect_left(deadline_days, day)
+                overdue_candidate = prefix_best[boundary - 1] if boundary else None
+                current_candidate = (
+                    suffix_best[boundary]
+                    if boundary < len(suffix_best)
+                    else None
+                )
+                for candidate, overdue in (
+                    (overdue_candidate, True),
+                    (current_candidate, False),
+                ):
+                    if candidate is None:
+                        continue
+                    entry_index, candidate_start, release_catalog = candidate
+                    base_weight, exposure, _, _ = entries[entry_index]
                     multiplier = (10 if exploited else 1) * (5 if overdue else 1)
-                    ranked_groups.append(
-                        ranked_group(multiplier, entries, candidate_entries)
+                    first_candidates.append(
+                        (
+                            -base_weight * multiplier,
+                            exposure.deployment_id,
+                            exposure.advisory_id,
+                            exposure,
+                            candidate_start,
+                            release_catalog,
+                        )
                     )
-            package_ranked = merge(
-                *ranked_groups,
+            candidate = min(
+                first_candidates,
                 key=lambda item: (item[0], item[1], item[2]),
+                default=None,
             )
-            candidate = next(package_ranked, None)
             if candidate is not None:
+                package_ranked = ranked_package(candidate, entries, groups, day)
                 heappush(
                     candidate_heap,
                     (
