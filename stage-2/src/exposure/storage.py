@@ -841,6 +841,10 @@ class Storage:
         Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self._query_cache: Optional[dict[str, Any]] = None
+        self._plan_event_days: Optional[tuple[int, ...]] = None
+        self._plan_cache: dict[
+            tuple[int, int, int], tuple[tuple[str, str, str, str], ...]
+        ] = {}
         self._conn = sqlite3.connect(
             self._db_path,
             check_same_thread=False,
@@ -1294,9 +1298,12 @@ class Storage:
     def _begin(self) -> None:
         self._conn.execute("BEGIN IMMEDIATE")
 
-    def _commit(self) -> None:
+    def _commit(self, *, invalidate_plan_cache: bool = True) -> None:
         self._conn.execute("COMMIT")
         self._query_cache = None
+        if invalidate_plan_cache:
+            self._plan_event_days = None
+            self._plan_cache.clear()
 
     def _rollback(self) -> None:
         try:
@@ -2155,9 +2162,43 @@ class Storage:
             for _, _, dep_id, pkg, ver in candidates[:slots]
         ]
 
+    def _plan_event_days_locked(self) -> tuple[int, ...]:
+        if self._plan_event_days is None:
+            event_days = {release.day for release in self._state.releases.values()}
+            event_days.update(
+                advisory.exploited_day
+                for advisory in self._state.advisories.values()
+                if advisory.exploited_day is not None
+            )
+            event_days.update(
+                exposure.fix_by + 1 for exposure in self._state.open_exposures.values()
+            )
+            for freeze in self._state.freezes:
+                event_days.add(freeze.from_day)
+                event_days.add(freeze.until + 1)
+            self._plan_event_days = tuple(sorted(event_days))
+        return self._plan_event_days
+
     def _generate_plan_locked(self, day: int, slots: int) -> list[dict[str, str]]:
         if slots == 0:
             return []
+
+        plan_cache_key = (
+            day % 7,
+            bisect_right(self._plan_event_days_locked(), day),
+            slots,
+        )
+        cached_upgrades = self._plan_cache.get(plan_cache_key)
+        if cached_upgrades is not None:
+            return [
+                {
+                    "deployment_id": deployment_id,
+                    "ecosystem": ecosystem,
+                    "package": package,
+                    "version": version,
+                }
+                for deployment_id, ecosystem, package, version in cached_upgrades
+            ]
 
         ranked: list[tuple[int, str, str, OpenExposure]] = []
         day_of_week = day % 7
@@ -2194,13 +2235,13 @@ class Storage:
             versions = self._state.releases_by_package.get(
                 (exposure.ecosystem, exposure.package), []
             )
-            cache_key = (
+            release_cache_key = (
                 exposure.ecosystem,
                 exposure.package,
                 exposure.version,
                 advisory.advisory_id,
             )
-            candidate_versions = release_candidates_cache.get(cache_key)
+            candidate_versions = release_candidates_cache.get(release_cache_key)
             if candidate_versions is None:
                 eligible_versions = []
                 for version in versions:
@@ -2217,7 +2258,7 @@ class Storage:
                         continue
                     eligible_versions.append(version)
                 candidate_versions = tuple(eligible_versions)
-                release_candidates_cache[cache_key] = candidate_versions
+                release_candidates_cache[release_cache_key] = candidate_versions
 
             chosen: Optional[str] = None
             chosen_slot: Optional[tuple[str, ...]] = None
@@ -2246,6 +2287,17 @@ class Storage:
             occupied_slots.add(chosen_slot)
             upgraded_packages.add(package_key)
 
+        if len(self._plan_cache) >= 32:
+            self._plan_cache.clear()
+        self._plan_cache[plan_cache_key] = tuple(
+            (
+                upgrade["deployment_id"],
+                upgrade["ecosystem"],
+                upgrade["package"],
+                upgrade["version"],
+            )
+            for upgrade in upgrades
+        )
         return upgrades
 
     def op_create_plan(
@@ -2285,7 +2337,7 @@ class Storage:
                 )
                 new_highest = self._set_highest_day_tx(day)
                 rec = self._save_idempotency_tx(caller, key, path, body_hash, 201, resp_body)
-                self._commit()
+                self._commit(invalidate_plan_cache=False)
             except Exception:
                 self._rollback()
                 raise
