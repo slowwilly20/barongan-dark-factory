@@ -846,7 +846,7 @@ class Storage:
             tuple[int, int, int], tuple[tuple[str, str, str, str], ...]
         ] = {}
         self._plan_rank_cache: dict[
-            tuple[int, int], tuple[tuple[int, str, str, OpenExposure], ...]
+            int, tuple[tuple[int, str, str, OpenExposure], ...]
         ] = {}
         self._conn = sqlite3.connect(
             self._db_path,
@@ -2204,22 +2204,12 @@ class Storage:
                 for deployment_id, ecosystem, package, version in cached_upgrades
             ]
 
-        ranking_cache_key = (plan_cache_key[0], plan_cache_key[1])
+        ranking_cache_key = plan_cache_key[1]
         ranked = self._plan_rank_cache.get(ranking_cache_key)
         if ranked is None:
             ranked_list: list[tuple[int, str, str, OpenExposure]] = []
-            day_of_week = day % 7
-            frozen_deployments = {
-                freeze.deployment_id
-                for freeze in self._state.freezes
-                if freeze.from_day <= day <= freeze.until
-            }
             for exposure in self._state.open_exposures.values():
                 deployment = self._state.deployments[exposure.deployment_id]
-                if day_of_week not in deployment.windows:
-                    continue
-                if deployment.deployment_id in frozen_deployments:
-                    continue
                 advisory = self._state.advisories[exposure.advisory_id]
                 exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
                 overdue = day > exposure.fix_by
@@ -2236,8 +2226,17 @@ class Storage:
         upgraded_packages: set[tuple[str, str, str]] = set()
         occupied_slots: set[tuple[str, ...]] = set()
         release_candidates_cache: dict[tuple[str, str, str, str], tuple[str, ...]] = {}
+        day_of_week = day % 7
+        frozen_deployments = {
+            freeze.deployment_id
+            for freeze in self._state.freezes
+            if freeze.from_day <= day <= freeze.until
+        }
 
         for _, deployment_id, _, exposure in ranked:
+            deployment = self._state.deployments[deployment_id]
+            if day_of_week not in deployment.windows or deployment_id in frozen_deployments:
+                continue
             package_key = (deployment_id, exposure.ecosystem, exposure.package)
             if package_key in upgraded_packages:
                 continue
