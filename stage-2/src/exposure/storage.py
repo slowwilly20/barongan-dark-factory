@@ -845,6 +845,9 @@ class Storage:
         self._plan_cache: dict[
             tuple[int, int, int], tuple[tuple[str, str, str, str], ...]
         ] = {}
+        self._plan_rank_cache: dict[
+            tuple[int, int], tuple[tuple[int, str, str, OpenExposure], ...]
+        ] = {}
         self._conn = sqlite3.connect(
             self._db_path,
             check_same_thread=False,
@@ -1304,6 +1307,7 @@ class Storage:
         if invalidate_plan_cache:
             self._plan_event_days = None
             self._plan_cache.clear()
+            self._plan_rank_cache.clear()
 
     def _rollback(self) -> None:
         try:
@@ -2200,26 +2204,34 @@ class Storage:
                 for deployment_id, ecosystem, package, version in cached_upgrades
             ]
 
-        ranked: list[tuple[int, str, str, OpenExposure]] = []
-        day_of_week = day % 7
-        frozen_deployments = {
-            freeze.deployment_id
-            for freeze in self._state.freezes
-            if freeze.from_day <= day <= freeze.until
-        }
-        for exposure in self._state.open_exposures.values():
-            deployment = self._state.deployments[exposure.deployment_id]
-            if day_of_week not in deployment.windows:
-                continue
-            if deployment.deployment_id in frozen_deployments:
-                continue
-            advisory = self._state.advisories[exposure.advisory_id]
-            exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
-            overdue = day > exposure.fix_by
-            weight = compute_weight(deployment.criticality, advisory.severity, exploited, overdue)
-            ranked.append((-weight, deployment.deployment_id, advisory.advisory_id, exposure))
+        ranking_cache_key = (plan_cache_key[0], plan_cache_key[1])
+        ranked = self._plan_rank_cache.get(ranking_cache_key)
+        if ranked is None:
+            ranked_list: list[tuple[int, str, str, OpenExposure]] = []
+            day_of_week = day % 7
+            frozen_deployments = {
+                freeze.deployment_id
+                for freeze in self._state.freezes
+                if freeze.from_day <= day <= freeze.until
+            }
+            for exposure in self._state.open_exposures.values():
+                deployment = self._state.deployments[exposure.deployment_id]
+                if day_of_week not in deployment.windows:
+                    continue
+                if deployment.deployment_id in frozen_deployments:
+                    continue
+                advisory = self._state.advisories[exposure.advisory_id]
+                exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
+                overdue = day > exposure.fix_by
+                weight = compute_weight(deployment.criticality, advisory.severity, exploited, overdue)
+                ranked_list.append((-weight, deployment.deployment_id, advisory.advisory_id, exposure))
 
-        ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+            ranked_list.sort(key=lambda item: (item[0], item[1], item[2]))
+            ranked = tuple(ranked_list)
+            if len(self._plan_rank_cache) >= 8:
+                self._plan_rank_cache.pop(next(iter(self._plan_rank_cache)))
+            self._plan_rank_cache[ranking_cache_key] = ranked
+
         upgrades: list[dict[str, str]] = []
         upgraded_packages: set[tuple[str, str, str]] = set()
         occupied_slots: set[tuple[str, ...]] = set()
