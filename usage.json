@@ -1,0 +1,24 @@
+{
+  "workspace": "C:\\Users\\koyung\\dark-factory\\submit-rerun2",
+  "sessions": 18,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 478327,
+      "cache_write": 0,
+      "cache_read": 28648236,
+      "output": 57381,
+      "first": "2026-12-17T14:10:04.206Z",
+      "last": "2026-12-19T10:04:08.441Z",
+      "sessions": 10
+    },
+    "codex-auto-review": {
+      "input": 366455,
+      "cache_write": 0,
+      "cache_read": 7871875,
+      "output": 18063,
+      "first": "2026-12-17T14:10:02.692Z",
+      "last": "2026-12-19T06:35:11.185Z",
+      "sessions": 8
+    }
+  }
+}
