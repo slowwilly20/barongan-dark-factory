@@ -2907,6 +2907,78 @@ class Storage:
         fixed = set(base) | {target}
         assignments = {target: target_version}
         existing_slots = {self._plan_slot_key(upgrade) for upgrade in plan_upgrades}
+        deployment = self._state.deployments[deployment_id]
+        current_versions = {
+            (package["ecosystem"], package["package"]): package["version"]
+            for package in deployment.packages
+        }
+        incoming_ranges: dict[tuple[str, str], set[tuple[Optional[str], Optional[str]]]] = {
+            package_key: set() for package_key in candidates
+        }
+        for owner_key, current_version in current_versions.items():
+            possible_versions = set(candidates.get(owner_key, [])) | {current_version}
+            if owner_key in base:
+                possible_versions.add(base[owner_key])
+            for owner_version in possible_versions:
+                owner_release = self._state.get_release(owner_key[0], owner_key[1], owner_version)
+                if owner_release is None:
+                    continue
+                for requirement in owner_release.requires:
+                    dependency = (owner_key[0], requirement["package"])
+                    if dependency in incoming_ranges:
+                        version_range = requirement["range"]
+                        incoming_ranges[dependency].add(
+                            (version_range["introduced"], version_range["fixed"])
+                        )
+
+        candidate_options: dict[tuple[str, str], list[str]] = {}
+        for package_key, versions in candidates.items():
+            options: list[str] = []
+            seen_effects: set[tuple[Any, ...]] = set()
+            for version in versions:
+                release = self._state.get_release(package_key[0], package_key[1], version)
+                if release is None:
+                    continue
+                requirements_signature = tuple(
+                    sorted(
+                        [
+                            (
+                                requirement["package"],
+                                requirement["range"]["introduced"],
+                                requirement["range"]["fixed"],
+                            )
+                            for requirement in release.requires
+                        ],
+                        key=lambda item: (item[0], item[1] or "", item[2] or ""),
+                    )
+                )
+                incoming_signature = tuple(
+                    self._requirement_range_holds(
+                        version,
+                        {"introduced": introduced, "fixed": fixed},
+                        package_key[0],
+                    )
+                    for introduced, fixed in sorted(
+                        incoming_ranges[package_key],
+                        key=lambda item: (item[0] or "", item[1] or ""),
+                    )
+                )
+                upgrade = {
+                    "deployment_id": deployment_id,
+                    "ecosystem": package_key[0],
+                    "package": package_key[1],
+                    "version": version,
+                }
+                effect = (
+                    requirements_signature,
+                    incoming_signature,
+                    self._plan_slot_key(upgrade) in existing_slots,
+                )
+                if effect not in seen_effects:
+                    seen_effects.add(effect)
+                    options.append(version)
+            candidate_options[package_key] = options
+
         best: Optional[list[dict[str, str]]] = None
         best_signature: Optional[tuple[Any, ...]] = None
         visited: set[tuple[tuple[str, str, str], ...]] = set()
@@ -2960,13 +3032,15 @@ class Storage:
                     best = additions
                     best_signature = score
                 return
+            if best is not None and len(current_assignments) >= len(best):
+                return
 
             owner, target_key = violation
             branch_keys = [owner, target_key]
             for package_key in branch_keys:
                 if package_key in fixed:
                     continue
-                for version in candidates.get(package_key, []):
+                for version in candidate_options.get(package_key, []):
                     if current_assignments.get(package_key) == version:
                         continue
                     next_assignments = dict(current_assignments)
@@ -3448,15 +3522,17 @@ class Storage:
         for change in self._state.changes[self._state.history_change_count :]:
             if change.day <= day:
                 changes_by_day.setdefault(change.day, []).append(change)
-        new_advisory_days: set[int] = set()
+        new_advisories_by_day: dict[int, list[str]] = {}
         for advisory_id, advisory in self._state.advisories.items():
             if (
                 advisory_id not in self._state.history_advisory_ids
                 and advisory.published_day <= day
             ):
-                new_advisory_days.add(advisory.published_day)
+                new_advisories_by_day.setdefault(advisory.published_day, []).append(advisory_id)
 
-        for event_day in sorted(set(scans_by_day) | set(changes_by_day) | new_advisory_days):
+        for event_day in sorted(
+            set(scans_by_day) | set(changes_by_day) | set(new_advisories_by_day)
+        ):
             for change in changes_by_day.get(event_day, []):
                 snapshot = deployments[change.deployment_id]
                 if change.criticality is not None:
@@ -3470,11 +3546,33 @@ class Storage:
                 self._refresh_history_exposures_for_deployment_locked(
                     scan.deployment_id, snapshot["packages"], event_day, exposures
                 )
-            if event_day in new_advisory_days:
+            for advisory_id in new_advisories_by_day.get(event_day, []):
+                advisory = self._state.advisories[advisory_id]
+                package_key = (advisory.ecosystem, advisory.package)
                 for deployment_id, snapshot in deployments.items():
-                    self._refresh_history_exposures_for_deployment_locked(
-                        deployment_id, snapshot["packages"], event_day, exposures
+                    package = next(
+                        (
+                            item
+                            for item in snapshot["packages"]
+                            if (item["ecosystem"], item["package"]) == package_key
+                        ),
+                        None,
                     )
+                    if package is None or not version_in_any_range(
+                        package["version"], advisory.ranges, advisory.ecosystem
+                    ):
+                        continue
+                    exposure_key = (deployment_id, advisory_id)
+                    if exposure_key not in exposures:
+                        exposures[exposure_key] = OpenExposure(
+                            deployment_id=deployment_id,
+                            advisory_id=advisory_id,
+                            ecosystem=advisory.ecosystem,
+                            package=advisory.package,
+                            version=package["version"],
+                            opened_day=event_day,
+                            fix_by=compute_fix_by(event_day, advisory.severity),
+                        )
         return deployments, exposures
 
     def _top_level_via_locked(

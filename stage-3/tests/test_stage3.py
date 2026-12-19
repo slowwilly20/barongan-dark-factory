@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -494,3 +495,105 @@ def test_stage2_import_preserves_replies_and_sets_history_floor(client_and_db):
     main_mod.storage.close()
     main_mod.storage = Storage(str(db_path))
     assert len(client.get("/exposures?as_of=4", headers=auth("ops-token")).json()["exposures"]) == 1
+
+
+def test_dependency_bundle_search_avoids_cartesian_dead_end(client_and_db):
+    client, _, _ = client_and_db
+    reset(client)
+    libz_range = {"introduced": "1.0.0", "fixed": "2.0.0"}
+    package_records = [{"ecosystem": "wren", "package": "libz", "version": "1.0.0"}]
+    assert release(client, "libz", "1.0.0").status_code == 201
+    assert release(client, "libz", "2.0.0").status_code == 201
+    for index in range(11):
+        package = f"app{index:02}"
+        requirements = [{"package": "libz", "range": libz_range}]
+        assert release(client, package, "1.0.0", requires=requirements).status_code == 201
+        package_records.append(
+            {"ecosystem": "wren", "package": package, "version": "1.0.0"}
+        )
+        if index < 10:
+            for version in ("2.0.0", "3.0.0", "4.0.0"):
+                assert release(client, package, version).status_code == 201
+
+    assert client.post(
+        "/deployments/d1/scans",
+        headers=auth("scanner-token", "bundle-scan"),
+        json={"day": 0, "packages": package_records},
+    ).status_code == 200
+    assert client.post(
+        "/advisories",
+        headers=auth("feed-token", "bundle-advisory"),
+        json={
+            "advisory_id": "A1",
+            "ecosystem": "wren",
+            "package": "libz",
+            "ranges": [libz_range],
+            "severity": 90,
+            "likelihood": 100,
+            "day": 0,
+        },
+    ).status_code == 201
+
+    started = time.perf_counter()
+    response = client.post(
+        "/plans", headers=auth("ops-token", "bundle-plan"), json={"day": 0, "slots": 12}
+    )
+    elapsed = time.perf_counter() - started
+
+    assert response.status_code == 201
+    assert response.json()["plan"]["upgrades"] == []
+    assert elapsed < 1.0
+
+
+def test_historical_reads_stay_within_request_timeout(client_and_db):
+    client, _, _ = client_and_db
+    deployments = [
+        {"deployment_id": f"d{index:03}", "team_id": "t1", "criticality": 3, "windows": [0]}
+        for index in range(100)
+    ]
+    reset_response = client.post(
+        "/_test/reset",
+        json={
+            "teams": [{"team_id": "t1", "token": "team-token"}],
+            "deployments": deployments,
+            "feed_token": "feed-token",
+            "scanner_token": "scanner-token",
+            "ops_token": "ops-token",
+        },
+    )
+    assert reset_response.status_code == 204
+    assert release(client, "libz", "1.0.0").status_code == 201
+    package = {"ecosystem": "wren", "package": "libz", "version": "1.0.0"}
+    for deployment in deployments:
+        assert client.post(
+            f"/deployments/{deployment['deployment_id']}/scans",
+            headers=auth("scanner-token", f"history-scan-{deployment['deployment_id']}"),
+            json={"day": 0, "packages": [package]},
+        ).status_code == 200
+    for day in range(1, 41):
+        assert client.post(
+            "/advisories",
+            headers=auth("feed-token", f"history-advisory-{day}"),
+            json={
+                "advisory_id": f"A{day:02}",
+                "ecosystem": "wren",
+                "package": "libz",
+                "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+                "severity": 90,
+                "likelihood": 100,
+                "day": day,
+            },
+        ).status_code == 201
+
+    requests = (
+        ("/summary?as_of=39", {"day", "open_exposures", "risk"}),
+        ("/deployments/d000?as_of=39", {"deployment"}),
+        ("/exposures?as_of=39&limit=1", {"exposures", "has_more"}),
+    )
+    for path, required_keys in requests:
+        started = time.perf_counter()
+        response = client.get(path, headers=auth("ops-token"))
+        elapsed = time.perf_counter() - started
+        assert response.status_code == 200
+        assert required_keys.issubset(response.json())
+        assert elapsed < 1.0
