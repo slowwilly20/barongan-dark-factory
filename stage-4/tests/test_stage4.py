@@ -1,0 +1,374 @@
+"""Stage 4 revision, late-scan, and accepted-risk checks."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "exposure.db"
+    monkeypatch.setenv("EXPOSURE_DB_PATH", str(db_path))
+    from exposure import main as main_mod
+    from exposure.storage import Storage
+
+    main_mod.storage.close()
+    main_mod.storage = Storage(str(db_path))
+    with TestClient(main_mod.app) as test_client:
+        yield test_client
+
+
+def auth(token: str, key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}", "Idempotency-Key": key}
+
+
+def setup_exposure(client: TestClient) -> None:
+    response = client.post(
+        "/_test/reset",
+        json={
+            "teams": [{"team_id": "t1", "token": "team-token"}],
+            "deployments": [
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3]}
+            ],
+            "feed_token": "feed-token",
+            "scanner_token": "scanner-token",
+            "ops_token": "ops-token",
+        },
+    )
+    assert response.status_code == 204
+    for version in ("1.0.0", "2.0.0"):
+        response = client.post(
+            "/releases",
+            headers=auth("feed-token", f"release-{version}"),
+            json={"package": "pkg", "version": version, "day": 0},
+        )
+        assert response.status_code == 201
+    response = client.post(
+        "/advisories",
+        headers=auth("feed-token", "advisory-A1"),
+        json={
+            "advisory_id": "A1",
+            "package": "pkg",
+            "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+            "severity": 50,
+            "likelihood": 100,
+            "day": 0,
+        },
+    )
+    assert response.status_code == 201
+    assert response.json()["advisory"]["amended_day"] is None
+    assert response.json()["advisory"]["withdrawn_day"] is None
+    response = client.post(
+        "/deployments/d1/scans",
+        headers=auth("scanner-token", "scan-1"),
+        json={"day": 1, "packages": [{"package": "pkg", "version": "1.0.0"}]},
+    )
+    assert response.status_code == 200
+
+
+def test_amendment_changes_day_read_deadline_and_withdrawal_closes_exposure(client):
+    setup_exposure(client)
+    before = client.get("/exposures", headers={"Authorization": "Bearer team-token"}, params={"as_of": 1})
+    assert before.status_code == 200
+    assert before.json()["exposures"][0]["fix_by"] == 91
+
+    amended = client.post(
+        "/advisories/A1/amendments",
+        headers=auth("feed-token", "amend-A1-2"),
+        json={"day": 2, "severity": 90},
+    )
+    assert amended.status_code == 200
+    assert amended.json()["advisory"]["amended_day"] == 2
+    after = client.get("/exposures", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 2})
+    assert after.status_code == 200
+    assert after.json()["exposures"][0]["opened_day"] == 1
+    assert after.json()["exposures"][0]["fix_by"] == 8
+    historical = client.get(
+        "/exposures", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 1}
+    )
+    assert historical.json()["exposures"][0]["fix_by"] == 91
+
+    changed_range = client.post(
+        "/advisories/A1/amendments",
+        headers=auth("feed-token", "amend-A1-3"),
+        json={"day": 3, "ranges": [{"introduced": "2.0.0", "fixed": None}]},
+    )
+    assert changed_range.status_code == 200
+    before_range_change = client.get(
+        "/exposures", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 2}
+    )
+    after_range_change = client.get(
+        "/exposures", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 3}
+    )
+    assert len(before_range_change.json()["exposures"]) == 1
+    assert after_range_change.json()["exposures"] == []
+
+    withdrawn = client.post(
+        "/advisories/A1/withdrawal",
+        headers=auth("feed-token", "withdraw-A1-4"),
+        json={"day": 4},
+    )
+    assert withdrawn.status_code == 200
+    assert withdrawn.json()["advisory"]["withdrawn_day"] == 4
+    current = client.get("/exposures", headers={"Authorization": "Bearer ops-token"})
+    assert current.status_code == 200
+    assert current.json()["exposures"] == []
+    conflicts = (
+        client.post(
+            "/advisories/A1/amendments",
+            headers=auth("feed-token", "amend-withdrawn"),
+            json={"day": 4, "severity": 10},
+        ),
+        client.post(
+            "/advisories/A1/withdrawal",
+            headers=auth("feed-token", "withdraw-again"),
+            json={"day": 4},
+        ),
+        client.post(
+            "/advisories/A1/exploited",
+            headers=auth("feed-token", "exploit-withdrawn"),
+            json={"day": 4},
+        ),
+    )
+    assert all(response.status_code == 409 for response in conflicts)
+    assert all(response.json()["error"]["code"] == "withdrawn" for response in conflicts)
+
+
+def test_late_scan_updates_only_until_the_next_later_scan(client):
+    setup_exposure(client)
+    plan = client.post(
+        "/plans",
+        headers=auth("ops-token", "plan-15"),
+        json={"day": 15, "slots": 0},
+    )
+    assert plan.status_code == 201
+    stale_plan = client.post(
+        "/plans", headers=auth("ops-token", "plan-14-stale"), json={"day": 14, "slots": 0}
+    )
+    assert stale_plan.status_code == 409
+    assert stale_plan.json()["error"]["code"] == "stale_time"
+    boundary_scan = client.post(
+        "/deployments/d1/scans",
+        headers=auth("scanner-token", "scan-at-boundary"),
+        json={"day": 1, "packages": [{"package": "pkg", "version": "1.0.0"}]},
+    )
+    assert boundary_scan.status_code == 200
+    too_old_scan = client.post(
+        "/deployments/d1/scans",
+        headers=auth("scanner-token", "scan-outside-boundary"),
+        json={"day": 0, "packages": [{"package": "pkg", "version": "1.0.0"}]},
+    )
+    assert too_old_scan.status_code == 409
+    assert too_old_scan.json()["error"]["code"] == "stale_time"
+
+    later_scan = client.post(
+        "/deployments/d1/scans",
+        headers=auth("scanner-token", "scan-10"),
+        json={"day": 10, "packages": [{"package": "pkg", "version": "2.0.0"}]},
+    )
+    assert later_scan.status_code == 200
+    late_scan = client.post(
+        "/deployments/d1/scans",
+        headers=auth("scanner-token", "scan-2-late"),
+        json={"day": 2, "packages": [{"package": "pkg", "version": "2.0.0"}]},
+    )
+    assert late_scan.status_code == 200
+    assert late_scan.json()["deployment"]["last_scan_day"] == 10
+
+    past = client.get("/exposures", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 3})
+    present = client.get("/exposures", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 12})
+    assert past.status_code == present.status_code == 200
+    assert past.json()["exposures"] == []
+    assert present.json()["exposures"] == []
+    before_late_scan_was_known = client.get(
+        "/exposures",
+        headers={"Authorization": "Bearer ops-token"},
+        params={"as_of": 3, "known": 3},
+    )
+    assert len(before_late_scan_was_known.json()["exposures"]) == 1
+
+
+def test_acceptance_marks_exposure_and_known_requires_as_of(client):
+    setup_exposure(client)
+    accepted = client.post(
+        "/acceptances",
+        headers=auth("team-token", "accept-d1-A1"),
+        json={"deployment_id": "d1", "advisory_id": "A1", "until": 10, "day": 1},
+    )
+    assert accepted.status_code == 201
+    assert accepted.json()["acceptance"] == {
+        "deployment_id": "d1",
+        "advisory_id": "A1",
+        "from": 1,
+        "until": 10,
+    }
+    exposures = client.get(
+        "/exposures",
+        headers={"Authorization": "Bearer team-token"},
+        params={"as_of": 1, "known": 1},
+    )
+    assert exposures.status_code == 200
+    assert exposures.json()["exposures"][0]["accepted_until"] == 10
+    summary = client.get(
+        "/summary",
+        headers={"Authorization": "Bearer ops-token"},
+        params={"as_of": 1, "known": 1},
+    )
+    assert summary.status_code == 200
+    assert summary.json()["risk"] == 0
+
+    invalid = client.get(
+        "/summary",
+        headers={"Authorization": "Bearer ops-token"},
+        params={"known": 1},
+    )
+    assert invalid.status_code == 422
+
+    plan = client.post("/plans", headers=auth("ops-token", "plan-11"), json={"day": 11, "slots": 0})
+    assert plan.status_code == 201
+    expired = client.get(
+        "/exposures",
+        headers={"Authorization": "Bearer team-token"},
+        params={"as_of": 11, "known": 11},
+    )
+    assert expired.status_code == 200
+    assert expired.json()["exposures"][0]["accepted_until"] is None
+    assert expired.json()["exposures"][0]["overdue"] is False
+
+
+def test_exploit_since_is_historical_but_known_tracks_flag_acceptance(client):
+    setup_exposure(client)
+    flagged = client.post(
+        "/advisories/A1/exploited",
+        headers=auth("feed-token", "exploit-A1-day2"),
+        json={"day": 2, "since": 0},
+    )
+    assert flagged.status_code == 200
+
+    hindsight = client.get(
+        "/exposures", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 1}
+    )
+    known_at_one = client.get(
+        "/exposures",
+        headers={"Authorization": "Bearer ops-token"},
+        params={"as_of": 1, "known": 1},
+    )
+    known_at_two = client.get(
+        "/exposures",
+        headers={"Authorization": "Bearer ops-token"},
+        params={"as_of": 1, "known": 2},
+    )
+    assert hindsight.json()["exposures"][0]["exploited"] is True
+    assert known_at_one.json()["exposures"][0]["exploited"] is False
+    assert known_at_two.json()["exposures"][0]["exploited"] is True
+
+    published_today = client.post(
+        "/advisories",
+        headers=auth("feed-token", "advisory-published-day2"),
+        json={
+            "advisory_id": "A2",
+            "package": "pkg",
+            "ranges": [{"introduced": "1.0.0", "fixed": None}],
+            "severity": 50,
+            "likelihood": 100,
+            "day": 2,
+        },
+    )
+    assert published_today.status_code == 201
+    before_publication = client.post(
+        "/advisories/A2/exploited",
+        headers=auth("feed-token", "exploit-before-published"),
+        json={"day": 3, "since": 1},
+    )
+    assert before_publication.status_code == 409
+    assert before_publication.json()["error"]["code"] == "before_publication"
+
+
+def test_accepted_risk_is_omitted_from_plans_without_mutating_deployment(client):
+    setup_exposure(client)
+    accepted = client.post(
+        "/acceptances",
+        headers=auth("team-token", "accept-plan"),
+        json={"deployment_id": "d1", "advisory_id": "A1", "until": 10, "day": 1},
+    )
+    assert accepted.status_code == 201
+
+    during_acceptance = client.post(
+        "/plans", headers=auth("ops-token", "plan-3"), json={"day": 3, "slots": 1}
+    )
+    assert during_acceptance.status_code == 201
+    assert during_acceptance.json()["plan"]["upgrades"] == []
+
+    after_expiration = client.post(
+        "/plans", headers=auth("ops-token", "plan-17"), json={"day": 17, "slots": 1}
+    )
+    assert after_expiration.status_code == 201
+    assert after_expiration.json()["plan"]["upgrades"] == [
+        {"deployment_id": "d1", "ecosystem": "plain", "package": "pkg", "version": "2.0.0"}
+    ]
+    deployment = client.get(
+        "/deployments/d1", headers={"Authorization": "Bearer ops-token"}
+    )
+    assert deployment.json()["deployment"]["packages"] == [
+        {"ecosystem": "plain", "package": "pkg", "version": "1.0.0"}
+    ]
+
+
+def test_stage3_import_sets_known_and_scan_floors(client):
+    setup_exposure(client)
+    document = copy.deepcopy(client.get("/_test/export").json())
+    document["format"] = "exposure-stage3-v1"
+    document.pop("temporal_events")
+    document.pop("known_floor")
+    document.pop("scan_floor")
+    for advisory in document["advisories"]:
+        advisory.pop("amended_day")
+        advisory.pop("withdrawn_day")
+    for record in document["idempotency_keys"]:
+        if record["path"] == "/advisories":
+            record["response_body"]["advisory"].pop("amended_day")
+            record["response_body"]["advisory"].pop("withdrawn_day")
+    payload = {key: value for key, value in document.items() if key != "digest"}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    document["digest"] = hashlib.sha256(b"exposure-stage3-v1:" + canonical).hexdigest()
+
+    imported = client.post("/_test/import", json=document)
+    assert imported.status_code == 204
+    replayed_advisory = client.post(
+        "/advisories",
+        headers=auth("feed-token", "advisory-A1"),
+        json={
+            "advisory_id": "A1",
+            "package": "pkg",
+            "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+            "severity": 50,
+            "likelihood": 100,
+            "day": 0,
+        },
+    )
+    assert replayed_advisory.status_code == 201
+    stage3_reply = next(
+        record["response_body"]
+        for record in document["idempotency_keys"]
+        if record["path"] == "/advisories"
+    )
+    assert replayed_advisory.json() == stage3_reply
+    stale_scan = client.post(
+        "/deployments/d1/scans",
+        headers=auth("scanner-token", "scan-before-import-floor"),
+        json={"day": 0, "packages": [{"package": "pkg", "version": "2.0.0"}]},
+    )
+    assert stale_scan.status_code == 409
+    unknown_past = client.get(
+        "/summary", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 1, "known": 0}
+    )
+    assert unknown_past.status_code == 422
+    known_at_import = client.get(
+        "/summary", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 1, "known": 1}
+    )
+    assert known_at_import.status_code == 200
