@@ -4333,22 +4333,23 @@ class Storage:
         edges: dict[tuple[str, str], list[tuple[str, str]]] = {}
         required: set[tuple[str, str]] = set()
         for package_key, version in installed.items():
-            release = (
-                releases.get((package_key[0], package_key[1], version))
-                if releases is not None
-                else self._state.get_release(package_key[0], package_key[1], version)
-            )
+            # Scans may use an equivalent spelling (e.g. Wren build metadata).
+            # Resolve the release identity, then restrict its data to the replay.
+            release = self._state.get_release(*package_key, version)
             if release is None:
                 continue
+            if releases is None:
+                requirements = release.requires
+            else:
+                historical = releases.get((*package_key, release.version))
+                if historical is None:
+                    continue
+                requirements = historical["requires"]
             edges[package_key] = []
-            requirements = (
-                release["requires"] if isinstance(release, dict) else release.requires
-            )
             for requirement in requirements:
                 dependency = (package_key[0], requirement["package"])
-                if dependency in installed and version_in_any_range(
-                    installed[dependency], [requirement["range"]], package_key[0]
-                ):
+                # A declaration defines reachability even when its range does not hold.
+                if dependency in installed:
                     edges[package_key].append(dependency)
                     required.add(dependency)
 
@@ -4440,7 +4441,7 @@ class Storage:
                             "via": self._top_level_via_locked(
                                 deployments[key[0]]["packages"],
                                 (exposure.ecosystem, exposure.package),
-                                releases if known is not None else None,
+                                releases,
                             ),
                         }
                     )

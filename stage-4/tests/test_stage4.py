@@ -536,18 +536,19 @@ def test_stage3_import_sets_known_and_scan_floors(client):
 
 def test_late_scan_revision_updates_historical_via_at_known_day(client):
     setup_exposure(client)
-    for package, dependency, introduced, fixed in (
-        ("lib008", "pkg", "1.0.0", "2.0.0"),
-        ("lib004", "lib008", "2.0.0", "3.0.0"),
+    for package, version, dependency, introduced, fixed in (
+        ("lib008", "2.0.0", "pkg", "1.0.0", "2.0.0"),
+        ("lib004", "1.0.0", "lib008", "2.0.0", "3.0.0"),
+        ("lib004", "2.0.0", None, None, None),
     ):
         release = client.post(
             "/releases",
-            headers=auth("feed-token", f"release-{package}"),
+            headers=auth("feed-token", f"release-{package}-{version}"),
             json={
                 "package": package,
-                "version": "1.0.0",
+                "version": version,
                 "day": 1,
-                "requires": [
+                "requires": [] if dependency is None else [
                     {
                         "package": dependency,
                         "range": {"introduced": introduced, "fixed": fixed},
@@ -557,14 +558,20 @@ def test_late_scan_revision_updates_historical_via_at_known_day(client):
         )
         assert release.status_code == 201
 
+    advance_to_eight = client.post(
+        "/plans", headers=auth("ops-token", "advance-to-eight"), json={"day": 8, "slots": 0}
+    )
+    assert advance_to_eight.status_code == 201
+
     initial_scan = client.post(
         "/deployments/d1/scans",
-        headers=auth("scanner-token", "scan-with-lib008"),
+        headers=auth("scanner-token", "scan-with-lib008-v2"),
         json={
-            "day": 2,
+            "day": 8,
             "packages": [
                 {"package": "pkg", "version": "1.0.0"},
-                {"package": "lib008", "version": "1.0.0"},
+                {"package": "lib008", "version": "2.0.0"},
+                {"package": "lib004", "version": "1.0.0"},
             ],
         },
     )
@@ -575,32 +582,159 @@ def test_late_scan_revision_updates_historical_via_at_known_day(client):
     )
     assert advanced.status_code == 201
 
+    known_at_sixteen_before_revision = client.get(
+        "/exposures",
+        headers={"Authorization": "Bearer ops-token"},
+        params={"as_of": 8, "known": 16},
+    )
+    assert known_at_sixteen_before_revision.status_code == 200
+    assert len(known_at_sixteen_before_revision.json()["exposures"]) == 1
+    assert known_at_sixteen_before_revision.json()["exposures"][0]["via"] == ["lib004"]
+
     revised_scan = client.post(
         "/deployments/d1/scans",
-        headers=auth("scanner-token", "late-scan-with-lib008"),
+        headers=auth("scanner-token", "late-scan-with-new-parent"),
         json={
             "day": 8,
             "packages": [
                 {"package": "pkg", "version": "1.0.0"},
-                {"package": "lib008", "version": "1.0.0"},
-                {"package": "lib004", "version": "1.0.0"},
+                {"package": "lib008", "version": "2.0.0"},
+                {"package": "lib004", "version": "2.0.0"},
             ],
         },
     )
     assert revised_scan.status_code == 200
 
-    known_at_eight = client.get(
-        "/exposures",
-        headers={"Authorization": "Bearer ops-token"},
-        params={"as_of": 8, "known": 8},
-    )
     known_at_seventeen = client.get(
         "/exposures",
         headers={"Authorization": "Bearer ops-token"},
         params={"as_of": 8, "known": 17},
     )
-    assert known_at_eight.status_code == known_at_seventeen.status_code == 200
-    assert len(known_at_eight.json()["exposures"]) == 1
+    known_at_sixteen_after_revision = client.get(
+        "/exposures",
+        headers={"Authorization": "Bearer ops-token"},
+        params={"as_of": 8, "known": 16},
+    )
+    assert known_at_seventeen.status_code == known_at_sixteen_after_revision.status_code == 200
     assert len(known_at_seventeen.json()["exposures"]) == 1
-    assert known_at_eight.json()["exposures"][0]["via"] == ["lib008"]
+    assert len(known_at_sixteen_after_revision.json()["exposures"]) == 1
     assert known_at_seventeen.json()["exposures"][0]["via"] == ["lib008"]
+    assert known_at_sixteen_after_revision.json()["exposures"][0]["via"] == ["lib004"]
+
+
+@pytest.mark.parametrize(
+    "lower_bound, ecosystem, parent_version",
+    [("1.0.0", "plain", "1.0.0"), ("2.0.0", "plain", "1.0.0"),
+     ("2.0.0", "wren", "1.0.0+local.1")],
+)
+def test_late_scan_uses_parent_declaration_even_out_of_range(client, lower_bound, ecosystem, parent_version):
+    reset = client.post(
+        "/_test/reset",
+        json={
+            "teams": [{"team_id": "t1", "token": "team-token"}],
+            "deployments": [
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3]}
+            ],
+            "feed_token": "feed-token",
+            "scanner_token": "scanner-token",
+            "ops_token": "ops-token",
+        },
+    )
+    assert reset.status_code == 204
+
+    for package, version, requires in (
+        ("component", "1.4.1", []),
+        (
+            "app",
+            "1.0.0",
+            [
+                {
+                    "package": "component",
+                    "range": {"introduced": lower_bound, "fixed": "3.0.0"},
+                }
+            ],
+        ),
+        ("app", "2.0.0", []),
+    ):
+        release = client.post(
+            "/releases",
+            headers=auth("feed-token", f"release-{package}-{version}"),
+            json={"ecosystem": ecosystem, "package": package, "version": version, "day": 1, "requires": requires},
+        )
+        assert release.status_code == 201
+
+    advisory = client.post(
+        "/advisories",
+        headers=auth("feed-token", "advisory-component"),
+        json={
+            "advisory_id": "ADV-TEST",
+            "ecosystem": ecosystem,
+            "package": "component",
+            "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+            "severity": 50,
+            "likelihood": 100,
+            "day": 1,
+        },
+    )
+    assert advisory.status_code == 201
+
+    initial_scan = client.post(
+        "/deployments/d1/scans",
+        headers=auth("scanner-token", "initial-direct-component"),
+        json={
+            "day": 9,
+            "packages": [
+                {"ecosystem": ecosystem, "package": "component", "version": "1.4.1"},
+                {"ecosystem": ecosystem, "package": "app", "version": "2.0.0"},
+            ],
+        },
+    )
+    assert initial_scan.status_code == 200
+    advance_known_day = client.post(
+        "/plans", headers=auth("ops-token", "advance-to-day-17"), json={"day": 17, "slots": 0}
+    )
+    assert advance_known_day.status_code == 201
+
+    before_revision = client.get(
+        "/exposures",
+        headers={"Authorization": "Bearer ops-token"},
+        params={"as_of": 9, "known": 16},
+    )
+    assert before_revision.status_code == 200
+    assert len(before_revision.json()["exposures"]) == 1
+    assert before_revision.json()["exposures"][0]["opened_day"] == 9
+    assert before_revision.json()["exposures"][0]["via"] == ["component"]
+
+    revised_scan = client.post(
+        "/deployments/d1/scans",
+        headers=auth("scanner-token", "late-parent-scan"),
+        json={
+            "day": 9,
+            "packages": [
+                {"ecosystem": ecosystem, "package": "component", "version": "1.4.1"},
+                {"ecosystem": ecosystem, "package": "app", "version": parent_version},
+            ],
+        },
+    )
+    assert revised_scan.status_code == 200
+
+    after_revision = client.get(
+        "/exposures",
+        headers={"Authorization": "Bearer ops-token"},
+        params={"as_of": 9, "known": 17},
+    )
+    repeat_before_revision = client.get(
+        "/exposures",
+        headers={"Authorization": "Bearer ops-token"},
+        params={"as_of": 9, "known": 16},
+    )
+    assert after_revision.status_code == repeat_before_revision.status_code == 200
+    assert len(after_revision.json()["exposures"]) == 1
+    assert len(repeat_before_revision.json()["exposures"]) == 1
+    assert after_revision.json()["exposures"][0]["opened_day"] == 9
+    assert repeat_before_revision.json()["exposures"][0]["opened_day"] == 9
+    assert after_revision.json()["exposures"][0]["via"] == ["app"]
+    assert repeat_before_revision.json()["exposures"][0]["via"] == ["component"]
+    for params in ({"as_of": 9}, {}):
+        result = client.get("/exposures", headers={"Authorization": "Bearer ops-token"}, params=params)
+        assert result.json()["exposures"][0]["via"] == ["app"]
