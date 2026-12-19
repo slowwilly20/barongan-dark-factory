@@ -321,6 +321,31 @@ def test_accepted_risk_is_omitted_from_plans_without_mutating_deployment(client)
 
 def test_stage3_import_sets_known_and_scan_floors(client):
     setup_exposure(client)
+    parent_release = client.post(
+        "/releases",
+        headers=auth("feed-token", "release-app-1"),
+        json={
+            "package": "app",
+            "version": "1.0.0",
+            "day": 1,
+            "requires": [
+                {"package": "pkg", "range": {"introduced": "1.0.0", "fixed": None}}
+            ],
+        },
+    )
+    assert parent_release.status_code == 201
+    updated_scan = client.post(
+        "/deployments/d1/scans",
+        headers=auth("scanner-token", "scan-with-app"),
+        json={
+            "day": 1,
+            "packages": [
+                {"package": "pkg", "version": "1.0.0"},
+                {"package": "app", "version": "1.0.0"},
+            ],
+        },
+    )
+    assert updated_scan.status_code == 200
     document = copy.deepcopy(client.get("/_test/export").json())
     document["format"] = "exposure-stage3-v1"
     document.pop("temporal_events")
@@ -372,3 +397,8 @@ def test_stage3_import_sets_known_and_scan_floors(client):
         "/summary", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 1, "known": 1}
     )
     assert known_at_import.status_code == 200
+    exposures = client.get(
+        "/exposures", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 1, "known": 1}
+    )
+    assert exposures.status_code == 200
+    assert exposures.json()["exposures"][0]["via"] == ["app"]

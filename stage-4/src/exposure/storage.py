@@ -269,6 +269,14 @@ def _upgrade_stage3_export(data: dict[str, Any]) -> dict[str, Any]:
                 "payload": deepcopy(scan),
             }
         )
+    for release in upgraded["releases"]:
+        events.append(
+            {
+                "day": release["day"],
+                "kind": "release",
+                "payload": deepcopy(release),
+            }
+        )
     for change in upgraded["changes"]:
         events.append(
             {
@@ -277,7 +285,7 @@ def _upgrade_stage3_export(data: dict[str, Any]) -> dict[str, Any]:
                 "payload": deepcopy(change),
             }
         )
-    order = {"change": 0, "advisory": 1, "scan": 2, "exploited": 3}
+    order = {"release": 0, "change": 1, "advisory": 2, "scan": 3, "exploited": 4}
     events.sort(key=lambda event: (event["day"], order[event["kind"]]))
     upgraded["temporal_events"] = [
         {"seq": index, **event} for index, event in enumerate(events, start=1)
@@ -615,8 +623,8 @@ class ServiceState:
                 or not _is_int(event_day)
                 or not (0 <= event_day <= highest_day)
                 or kind not in {
-                    "request", "advisory", "amendment", "withdrawal", "exploited",
-                    "scan", "change", "acceptance",
+                    "request", "release", "advisory", "amendment", "withdrawal",
+                    "exploited", "scan", "change", "acceptance",
                 }
                 or not isinstance(payload, dict)
                 or "accepted_day" in payload
@@ -2220,6 +2228,17 @@ class Storage:
                     "INSERT INTO releases (ecosystem, package, version, day, requires_json) VALUES (?, ?, ?, ?, ?)",
                     (ecosystem, package, version, day, json.dumps(release.requires)),
                 )
+                temporal_event = self._append_temporal_event_tx(
+                    day,
+                    "release",
+                    {
+                        "ecosystem": ecosystem,
+                        "package": package,
+                        "version": version,
+                        "day": day,
+                        "requires": deepcopy(release.requires),
+                    },
+                )
                 new_highest = self._set_highest_day_tx(day)
                 rec = self._save_idempotency_tx(caller, key, path, body_hash, 201, resp_body)
                 self._commit()
@@ -2231,8 +2250,10 @@ class Storage:
             pkg_list = self._state.releases_by_package.setdefault((ecosystem, package), [])
             pkg_list.append(version)
             pkg_list.sort(key=cmp_to_key(lambda a, b: version_compare(a, b, ecosystem)))
+            self._state.temporal_events.append(temporal_event)
             self._state.highest_day = new_highest
             self._state.idempotency_keys[(caller, key)] = rec
+            self._invalidate_stage4_caches_locked()
             return (201, resp_body)
 
     def op_create_yank(
@@ -2638,7 +2659,7 @@ class Storage:
                 )
                 temporal_event = self._append_temporal_event_tx(day, "amendment", event_payload)
                 new_highest = self._set_highest_day_tx(day)
-                _, _, exposures, _ = self._stage4_history_at_day_locked(new_highest)
+                _, _, exposures, _, _ = self._stage4_history_at_day_locked(new_highest)
                 self._replace_open_exposures_tx(exposures)
                 rec = self._save_idempotency_tx(
                     caller, key, path, body_hash, 200, resp_body, request_day=day
@@ -2708,7 +2729,7 @@ class Storage:
                     day, "withdrawal", {"advisory_id": advisory_id}
                 )
                 new_highest = self._set_highest_day_tx(day)
-                _, _, exposures, _ = self._stage4_history_at_day_locked(new_highest)
+                _, _, exposures, _, _ = self._stage4_history_at_day_locked(new_highest)
                 self._replace_open_exposures_tx(exposures)
                 rec = self._save_idempotency_tx(
                     caller, key, path, body_hash, 200, resp_body, request_day=day
@@ -2754,7 +2775,7 @@ class Storage:
                 return self._record_refusal_locked(
                     caller, key, path, body_hash, 404, "not_found", "exposure not found"
                 )
-            _, _, exposures, _ = self._stage4_history_at_day_locked(day)
+            _, _, exposures, _, _ = self._stage4_history_at_day_locked(day)
             if (deployment_id, advisory_id) not in exposures:
                 return self._record_refusal_locked(
                     caller, key, path, body_hash, 409, "not_exposed", "exposure is not open"
@@ -2847,7 +2868,7 @@ class Storage:
                     },
                 )
                 new_highest = self._set_highest_day_tx(day)
-                snapshots, _, exposures, _ = self._stage4_history_at_day_locked(new_highest)
+                snapshots, _, exposures, _, _ = self._stage4_history_at_day_locked(new_highest)
                 current = snapshots[deployment_id]
                 self._conn.execute(
                     "UPDATE deployments SET packages_json = ?, last_scan_day = ? WHERE deployment_id = ?",
@@ -3568,7 +3589,7 @@ class Storage:
     def _generate_dependency_plan_locked(self, day: int, slots: int) -> list[dict[str, str]]:
         if slots == 0 or not self._state.open_exposures:
             return []
-        _, _, _, acceptances = self._stage4_history_at_day_locked(day)
+        _, _, _, acceptances, _ = self._stage4_history_at_day_locked(day)
         accepted_keys = set(self._accepted_until_map(acceptances, day))
         frozen = {
             freeze.deployment_id
@@ -3770,7 +3791,7 @@ class Storage:
                     release_catalog,
                 )
 
-        _, _, _, acceptances = self._stage4_history_at_day_locked(day)
+        _, _, _, acceptances, _ = self._stage4_history_at_day_locked(day)
         accepted_keys = set(self._accepted_until_map(acceptances, day))
 
         def ranked_package(entries, candidate_index, day):
@@ -4114,6 +4135,7 @@ class Storage:
         dict[str, dict[str, Any]],
         dict[tuple[str, str], OpenExposure],
         list[dict[str, Any]],
+        dict[tuple[str, str, str], dict[str, Any]],
     ]:
         if day < self._state.history_floor:
             raise ValueError("as_of is outside the available history")
@@ -4143,6 +4165,7 @@ class Storage:
             for deployment_id, deployment in self._state.deployments.items()
         }
         advisories: dict[str, dict[str, Any]] = {}
+        releases: dict[tuple[str, str, str], dict[str, Any]] = {}
         exposures: dict[tuple[str, str], OpenExposure] = {}
         acceptances: list[dict[str, Any]] = []
 
@@ -4190,7 +4213,11 @@ class Storage:
             event_day = event["day"]
             payload = event["payload"]
             kind = event["kind"]
-            if kind == "advisory":
+            if kind == "release":
+                releases[(payload["ecosystem"], payload["package"], payload["version"])] = (
+                    deepcopy(payload)
+                )
+            elif kind == "advisory":
                 advisories[payload["advisory_id"]] = {
                     **deepcopy(payload),
                     "exploited_day": None,
@@ -4238,10 +4265,13 @@ class Storage:
             advisory = advisories.get(exposure.advisory_id)
             if advisory is not None:
                 exposure.fix_by = compute_fix_by(exposure.opened_day, advisory["severity"])
-        return deployments, advisories, exposures, acceptances
+        return deployments, advisories, exposures, acceptances, releases
 
     def _top_level_via_locked(
-        self, packages: list[dict[str, str]], target: tuple[str, str]
+        self,
+        packages: list[dict[str, str]],
+        target: tuple[str, str],
+        releases: Optional[dict[tuple[str, str, str], dict[str, Any]]] = None,
     ) -> list[str]:
         installed = {
             (package["ecosystem"], package["package"]): package["version"]
@@ -4250,11 +4280,18 @@ class Storage:
         edges: dict[tuple[str, str], list[tuple[str, str]]] = {}
         required: set[tuple[str, str]] = set()
         for package_key, version in installed.items():
-            release = self._state.get_release(package_key[0], package_key[1], version)
+            release = (
+                releases.get((package_key[0], package_key[1], version))
+                if releases is not None
+                else self._state.get_release(package_key[0], package_key[1], version)
+            )
             if release is None:
                 continue
             edges[package_key] = []
-            for requirement in release.requires:
+            requirements = (
+                release["requires"] if isinstance(release, dict) else release.requires
+            )
+            for requirement in requirements:
                 dependency = (package_key[0], requirement["package"])
                 if dependency in installed:
                     edges[package_key].append(dependency)
@@ -4309,7 +4346,7 @@ class Storage:
     ) -> tuple[list[dict[str, Any]], bool]:
         with self._lock:
             if as_of is not None:
-                deployments, advisories, historical_exposures, acceptances = (
+                deployments, advisories, historical_exposures, acceptances, releases = (
                     self._stage4_history_at_day_locked(as_of, known)
                 )
                 accepted_until = self._accepted_until_map(acceptances, as_of)
@@ -4348,6 +4385,7 @@ class Storage:
                             "via": self._top_level_via_locked(
                                 deployments[key[0]]["packages"],
                                 (exposure.ecosystem, exposure.package),
+                                releases if known is not None else None,
                             ),
                         }
                     )
@@ -4425,7 +4463,7 @@ class Storage:
             overdue_count = 0
             exploited_count = 0
             risk = 0
-            _, _, _, acceptances = self._stage4_history_at_day_locked(day)
+            _, _, _, acceptances, _ = self._stage4_history_at_day_locked(day)
             accepted_until = self._accepted_until_map(acceptances, day)
 
             for key in sorted(self._state.open_exposures):
@@ -4490,7 +4528,7 @@ class Storage:
     ) -> dict[str, Any]:
         with self._lock:
             if as_of is not None:
-                deployments, advisories, exposures, acceptances = (
+                deployments, advisories, exposures, acceptances, _ = (
                     self._stage4_history_at_day_locked(as_of, known)
                 )
                 accepted_until = self._accepted_until_map(acceptances, as_of)
