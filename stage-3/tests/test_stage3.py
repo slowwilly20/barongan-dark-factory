@@ -512,8 +512,19 @@ def test_dependency_bundle_search_avoids_cartesian_dead_end(client_and_db):
             {"ecosystem": "wren", "package": package, "version": "1.0.0"}
         )
         if index < 10:
-            for version in ("2.0.0", "3.0.0", "4.0.0"):
-                assert release(client, package, version).status_code == 201
+            for version, fixed in (
+                ("2.0.0", "3.0.0"),
+                ("3.0.0", "4.0.0"),
+                ("4.0.0", "5.0.0"),
+            ):
+                requirements = [
+                    {
+                        "package": "libz",
+                        "range": {"introduced": "2.0.0", "fixed": fixed},
+                    }
+                ]
+                response = release(client, package, version, requires=requirements)
+                assert response.status_code == 201
 
     assert client.post(
         "/deployments/d1/scans",

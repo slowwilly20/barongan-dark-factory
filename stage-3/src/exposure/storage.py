@@ -2912,6 +2912,22 @@ class Storage:
             (package["ecosystem"], package["package"]): package["version"]
             for package in deployment.packages
         }
+        fixed_versions = {**base, target: target_version}
+        for owner_key, current_version in current_versions.items():
+            if owner_key not in fixed and candidates.get(owner_key):
+                continue
+            owner_version = fixed_versions.get(owner_key, current_version)
+            owner_release = self._state.get_release(owner_key[0], owner_key[1], owner_version)
+            if owner_release is None:
+                return None
+            for requirement in owner_release.requires:
+                dependency = (owner_key[0], requirement["package"])
+                dependency_version = fixed_versions.get(dependency)
+                if dependency_version is not None and not self._requirement_range_holds(
+                    dependency_version, requirement["range"], owner_key[0]
+                ):
+                    return None
+
         incoming_ranges: dict[tuple[str, str], set[tuple[Optional[str], Optional[str]]]] = {
             package_key: set() for package_key in candidates
         }
