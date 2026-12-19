@@ -1255,7 +1255,9 @@ class ServiceState:
                 package_key = (p["ecosystem"], p["package"])
                 for aid in state.advisories_by_package.get(package_key, []):
                     adv = state.advisories[aid]
-                    if version_in_any_range(p["version"], adv.ranges, adv.ecosystem):
+                    if adv.withdrawn_day is None and version_in_any_range(
+                        p["version"], adv.ranges, adv.ecosystem
+                    ):
                         expected_exposures[(dep.deployment_id, aid)] = (
                             p["ecosystem"], p["package"], p["version"]
                         )
@@ -1663,7 +1665,9 @@ class Storage:
                     (p["ecosystem"], p["package"]), []
                 ):
                     adv = state.advisories[aid]
-                    if version_in_any_range(p["version"], adv.ranges, adv.ecosystem):
+                    if adv.withdrawn_day is None and version_in_any_range(
+                        p["version"], adv.ranges, adv.ecosystem
+                    ):
                         expected_exposures[(dep.deployment_id, aid)] = (
                             p["ecosystem"], p["package"], p["version"]
                         )
@@ -4168,37 +4172,75 @@ class Storage:
         releases: dict[tuple[str, str, str], dict[str, Any]] = {}
         exposures: dict[tuple[str, str], OpenExposure] = {}
         acceptances: list[dict[str, Any]] = []
+        advisories_by_package: dict[tuple[str, str], list[str]] = {}
+        deployments_by_package: dict[tuple[str, str], set[str]] = {}
+        exposures_by_deployment: dict[str, set[tuple[str, str]]] = {}
 
-        def refresh_exposures(event_day: int) -> None:
-            nonlocal exposures
-            refreshed: dict[tuple[str, str], OpenExposure] = {}
-            for deployment_id, snapshot in deployments.items():
-                for package in snapshot["packages"]:
-                    for advisory_id, advisory in advisories.items():
-                        if (
-                            advisory["published_day"] > event_day
-                            or advisory.get("withdrawn_day") is not None
-                            and advisory["withdrawn_day"] <= event_day
-                            or (package["ecosystem"], package["package"])
-                            != (advisory["ecosystem"], advisory["package"])
-                            or not version_in_any_range(
-                                package["version"], advisory["ranges"], advisory["ecosystem"]
-                            )
-                        ):
-                            continue
-                        key = (deployment_id, advisory_id)
-                        existing = exposures.get(key)
-                        opened_day = existing.opened_day if existing is not None else event_day
-                        refreshed[key] = OpenExposure(
-                            deployment_id=deployment_id,
-                            advisory_id=advisory_id,
-                            ecosystem=advisory["ecosystem"],
-                            package=advisory["package"],
-                            version=package["version"],
-                            opened_day=opened_day,
-                            fix_by=compute_fix_by(opened_day, advisory["severity"]),
-                        )
-            exposures = refreshed
+        def remove_exposure(key: tuple[str, str]) -> None:
+            if exposures.pop(key, None) is not None:
+                exposures_by_deployment.get(key[0], set()).discard(key)
+
+        def refresh_exposure(
+            deployment_id: str,
+            advisory_id: str,
+            event_day: int,
+            previous: Optional[OpenExposure] = None,
+        ) -> None:
+            key = (deployment_id, advisory_id)
+            snapshot = deployments[deployment_id]
+            advisory = advisories[advisory_id]
+            package_key = (advisory["ecosystem"], advisory["package"])
+            package = next(
+                (
+                    item
+                    for item in snapshot["packages"]
+                    if (item["ecosystem"], item["package"]) == package_key
+                ),
+                None,
+            )
+            withdrawn_day = advisory.get("withdrawn_day")
+            if (
+                package is None
+                or advisory["published_day"] > event_day
+                or withdrawn_day is not None and withdrawn_day <= event_day
+                or not version_in_any_range(
+                    package["version"], advisory["ranges"], advisory["ecosystem"]
+                )
+            ):
+                remove_exposure(key)
+                return
+
+            existing = previous if previous is not None else exposures.get(key)
+            opened_day = existing.opened_day if existing is not None else event_day
+            exposures[key] = OpenExposure(
+                deployment_id=deployment_id,
+                advisory_id=advisory_id,
+                ecosystem=advisory["ecosystem"],
+                package=advisory["package"],
+                version=package["version"],
+                opened_day=opened_day,
+                fix_by=compute_fix_by(opened_day, advisory["severity"]),
+            )
+            exposures_by_deployment.setdefault(deployment_id, set()).add(key)
+
+        def refresh_deployment_exposures(deployment_id: str, event_day: int) -> None:
+            previous_keys = list(exposures_by_deployment.get(deployment_id, ()))
+            previous = {key: exposures[key] for key in previous_keys}
+            for key in previous_keys:
+                remove_exposure(key)
+            for package in deployments[deployment_id]["packages"]:
+                package_key = (package["ecosystem"], package["package"])
+                for advisory_id in advisories_by_package.get(package_key, ()):
+                    key = (deployment_id, advisory_id)
+                    refresh_exposure(
+                        deployment_id, advisory_id, event_day, previous.get(key)
+                    )
+
+        def refresh_advisory_exposures(advisory_id: str, event_day: int) -> None:
+            advisory = advisories[advisory_id]
+            package_key = (advisory["ecosystem"], advisory["package"])
+            for deployment_id in deployments_by_package.get(package_key, ()):
+                refresh_exposure(deployment_id, advisory_id, event_day)
 
         visible_events = sorted(
             (
@@ -4218,13 +4260,16 @@ class Storage:
                     deepcopy(payload)
                 )
             elif kind == "advisory":
-                advisories[payload["advisory_id"]] = {
+                advisory_id = payload["advisory_id"]
+                advisories[advisory_id] = {
                     **deepcopy(payload),
                     "exploited_day": None,
                     "amended_day": None,
                     "withdrawn_day": None,
                 }
-                refresh_exposures(event_day)
+                package_key = (payload["ecosystem"], payload["package"])
+                advisories_by_package.setdefault(package_key, []).append(advisory_id)
+                refresh_advisory_exposures(advisory_id, event_day)
             elif kind == "amendment":
                 advisory = advisories.get(payload["advisory_id"])
                 if advisory is not None:
@@ -4233,12 +4278,12 @@ class Storage:
                     if "severity" in payload:
                         advisory["severity"] = payload["severity"]
                     advisory["amended_day"] = event_day
-                    refresh_exposures(event_day)
+                    refresh_advisory_exposures(payload["advisory_id"], event_day)
             elif kind == "withdrawal":
                 advisory = advisories.get(payload["advisory_id"])
                 if advisory is not None:
                     advisory["withdrawn_day"] = event_day
-                    refresh_exposures(event_day)
+                    refresh_advisory_exposures(payload["advisory_id"], event_day)
             elif kind == "exploited":
                 advisory = advisories.get(payload["advisory_id"])
                 if advisory is not None:
@@ -4247,9 +4292,17 @@ class Storage:
                 deployment_id = payload["deployment_id"]
                 if deployment_id in deployments:
                     snapshot = deployments[deployment_id]
+                    for package in snapshot["packages"]:
+                        package_key = (package["ecosystem"], package["package"])
+                        deployments_by_package.get(package_key, set()).discard(deployment_id)
                     snapshot["packages"] = deepcopy(payload["packages"])
                     snapshot["last_scan_day"] = event_day
-                    refresh_exposures(event_day)
+                    for package in snapshot["packages"]:
+                        package_key = (package["ecosystem"], package["package"])
+                        deployments_by_package.setdefault(package_key, set()).add(
+                            deployment_id
+                        )
+                    refresh_deployment_exposures(deployment_id, event_day)
             elif kind == "change":
                 deployment_id = payload["deployment_id"]
                 if deployment_id in deployments:

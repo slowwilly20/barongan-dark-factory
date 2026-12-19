@@ -331,6 +331,13 @@ class ExploitedRequest(StrictModel):
     day: int = Field(..., ge=0)
     since: Optional[int] = Field(default=None, ge=0)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_null_since(cls, data: object) -> object:
+        if isinstance(data, dict) and "since" in data and data["since"] is None:
+            raise ValueError("since cannot be null")
+        return data
+
     @model_validator(mode="after")
     def _validate_since(self) -> "ExploitedRequest":
         if self.since is not None and self.since > self.day:

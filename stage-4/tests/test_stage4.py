@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -137,6 +138,43 @@ def test_amendment_changes_day_read_deadline_and_withdrawal_closes_exposure(clie
     )
     assert all(response.status_code == 409 for response in conflicts)
     assert all(response.json()["error"]["code"] == "withdrawn" for response in conflicts)
+
+
+def test_withdrawn_advisory_survives_restart(client):
+    setup_exposure(client)
+    withdrawn = client.post(
+        "/advisories/A1/withdrawal",
+        headers=auth("feed-token", "withdraw-before-restart"),
+        json={"day": 2},
+    )
+    assert withdrawn.status_code == 200
+
+    from exposure import main as main_mod
+    from exposure.storage import Storage
+
+    original_storage = main_mod.storage
+    db_path = original_storage._db_path
+    original_storage.close()
+    main_mod.storage = Storage(db_path)
+
+    exposures = client.get("/exposures", headers={"Authorization": "Bearer ops-token"})
+    assert exposures.status_code == 200
+    assert exposures.json()["exposures"] == []
+
+
+def test_withdrawn_advisory_export_can_be_reimported(client):
+    setup_exposure(client)
+    withdrawn = client.post(
+        "/advisories/A1/withdrawal",
+        headers=auth("feed-token", "withdraw-before-import"),
+        json={"day": 2},
+    )
+    assert withdrawn.status_code == 200
+
+    exported = client.get("/_test/export")
+    assert exported.status_code == 200
+    imported = client.post("/_test/import", json=exported.json())
+    assert imported.status_code == 204
 
 
 def test_late_scan_updates_only_until_the_next_later_scan(client):
@@ -287,6 +325,98 @@ def test_exploit_since_is_historical_but_known_tracks_flag_acceptance(client):
     )
     assert before_publication.status_code == 409
     assert before_publication.json()["error"]["code"] == "before_publication"
+
+
+def test_exploit_since_rejects_explicit_null(client):
+    setup_exposure(client)
+    null_since = client.post(
+        "/advisories/A1/exploited",
+        headers=auth("feed-token", "exploit-null-since"),
+        json={"day": 2, "since": None},
+    )
+    assert null_since.status_code == 422
+    assert null_since.json()["error"]["code"] == "validation_failed"
+
+    omitted_since = client.post(
+        "/advisories/A1/exploited",
+        headers=auth("feed-token", "exploit-omitted-since"),
+        json={"day": 2},
+    )
+    assert omitted_since.status_code == 200
+    assert omitted_since.json()["advisory"]["exploited_day"] == 2
+
+
+def test_historical_summary_and_scan_meet_one_second_budget(client):
+    deployments = [
+        {
+            "deployment_id": f"d{index:03d}",
+            "team_id": "t1",
+            "criticality": 3,
+            "windows": [0, 3],
+        }
+        for index in range(100)
+    ]
+    reset = client.post(
+        "/_test/reset",
+        json={
+            "teams": [{"team_id": "t1", "token": "team-token"}],
+            "deployments": deployments,
+            "feed_token": "feed-token",
+            "scanner_token": "scanner-token",
+            "ops_token": "ops-token",
+        },
+    )
+    assert reset.status_code == 204
+
+    for version in ("1.0.0", "2.0.0"):
+        release = client.post(
+            "/releases",
+            headers=auth("feed-token", f"perf-release-{version}"),
+            json={"package": "pkg", "version": version, "day": 0},
+        )
+        assert release.status_code == 201
+    for index in range(60):
+        advisory = client.post(
+            "/advisories",
+            headers=auth("feed-token", f"perf-advisory-{index}"),
+            json={
+                "advisory_id": f"A{index:03d}",
+                "package": "pkg",
+                "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+                "severity": 50,
+                "likelihood": 100,
+                "day": 0,
+            },
+        )
+        assert advisory.status_code == 201
+
+    for index in range(130):
+        deployment_index = index if index < 78 else index - 78
+        scan = client.post(
+            f"/deployments/d{deployment_index:03d}/scans",
+            headers=auth("scanner-token", f"perf-scan-{index}"),
+            json={"day": 1, "packages": [{"package": "pkg", "version": "1.0.0"}]},
+        )
+        assert scan.status_code == 200
+
+    started = time.perf_counter()
+    summary = client.get(
+        "/summary", headers={"Authorization": "Bearer ops-token"}, params={"as_of": 1}
+    )
+    summary_elapsed = time.perf_counter() - started
+    assert summary.status_code == 200
+    assert summary.json()["open_exposures"] == 4680
+    assert summary_elapsed < 1.0
+
+    started = time.perf_counter()
+    scan = client.post(
+        "/deployments/d000/scans",
+        headers=auth("scanner-token", "perf-scan-after-history"),
+        json={"day": 1, "packages": [{"package": "pkg", "version": "1.0.0"}]},
+    )
+    scan_elapsed = time.perf_counter() - started
+    assert scan.status_code == 200
+    assert scan_elapsed < 1.0
 
 
 def test_accepted_risk_is_omitted_from_plans_without_mutating_deployment(client):
