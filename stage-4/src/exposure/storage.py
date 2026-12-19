@@ -4346,7 +4346,9 @@ class Storage:
             )
             for requirement in requirements:
                 dependency = (package_key[0], requirement["package"])
-                if dependency in installed:
+                if dependency in installed and version_in_any_range(
+                    installed[dependency], [requirement["range"]], package_key[0]
+                ):
                     edges[package_key].append(dependency)
                     required.add(dependency)
 
