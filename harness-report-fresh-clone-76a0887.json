@@ -1,0 +1,105 @@
+{
+  "revision": "",
+  "track": "exposure",
+  "stages": {
+    "1": "pass",
+    "2": "pass",
+    "3": "pass",
+    "4": "pass"
+  },
+  "highest_contiguous": 4,
+  "started_at": "2026-12-19T12:42:01.984869+00:00",
+  "finished_at": "2026-12-19T12:44:34.877006+00:00",
+  "schema_version": 2,
+  "run_id": "51c3081eb8bd45d4b80e75853952ff1b",
+  "mode": "host",
+  "provenance": "external-url",
+  "state": "completed",
+  "pytest_args": [],
+  "suite_digest": "7a4f9588004566aba39a0c8879b9daa4c17c5b61f39921d9bc90728720726970",
+  "suite_digests": {
+    "1": "1cf6c8014529136faaf13d7338ca00ae81ae16df5b0d64e971c86230c047e119",
+    "2": "46ab40095fb0473344d709afc80abc6e7a7bdb0c1a80a4bc3ffb712b5af67d89",
+    "3": "5f845ed16ddf9e455f36e5dba90aff3c3a35c07cd1d8578d3a7b07960e8d10f8",
+    "4": "1bbe33ec1a37cf7a2b26a14b8c957f587b96ce4e9e375c9124cd2d25d56caab9"
+  },
+  "checks": {
+    "1": {
+      "collected": 8,
+      "passed": 8,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "deselected": 0,
+      "xfailed": 0,
+      "leaks": 0,
+      "fabrications": 0,
+      "economy": null,
+      "files": {
+        "stage_1/test_sample.py": {
+          "passed": 8,
+          "total": 8
+        }
+      }
+    },
+    "2": {
+      "collected": 12,
+      "passed": 12,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "deselected": 0,
+      "xfailed": 0,
+      "leaks": 0,
+      "fabrications": 0,
+      "economy": null,
+      "files": {
+        "stage_2/test_sample.py": {
+          "passed": 12,
+          "total": 12
+        }
+      }
+    },
+    "3": {
+      "collected": 6,
+      "passed": 6,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "deselected": 0,
+      "xfailed": 0,
+      "leaks": 0,
+      "fabrications": 0,
+      "economy": null,
+      "files": {
+        "stage_3/test_sample.py": {
+          "passed": 6,
+          "total": 6
+        }
+      }
+    },
+    "4": {
+      "collected": 6,
+      "passed": 6,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "deselected": 0,
+      "xfailed": 0,
+      "leaks": 0,
+      "fabrications": 0,
+      "economy": null,
+      "files": {
+        "stage_4/test_sample.py": {
+          "passed": 6,
+          "total": 6
+        }
+      }
+    }
+  },
+  "implementation_stage": "4",
+  "overshoot": null,
+  "claimed_stage": null,
+  "share": null,
+  "upgrade_sources": {}
+}

@@ -4,7 +4,10 @@ A dark factory in Band Desktop: seats that plan, build, hand off with
 evidence, and independently reject bad work. The human input per stage is one
 dispatch (task plus specification). Seats resolve ambiguity in the room,
 commit revisions, and a different seat verifies each exact revision from a
-clean build before the Lead closes the stage.
+clean build before the Lead closes the stage. Autonomy qualification: one
+planned dispatch per stage, plus duplicate dispatches after an operator
+connection drop; the operator executed one stage-3 merge over SSH without
+changing code. See Disclosures.
 
 ## Seats (as they actually ran)
 
@@ -47,7 +50,11 @@ different problem.
 - Stage 4: REQUEST CHANGES (restart after withdrawn advisory, historical
   summary over budget, validation), then two official-harness failures
   (5/6) fixed through the room in two rounds — the second with a disclosed
-  role swap (Codex authored, Junie rechecked) — ending 6/6 on every stage.
+  role swap (Codex authored, Junie rechecked) — ending stage 1: 8/8, stage 2: 12/12, stage 3: 6/6, stage 4: 6/6
+  (32/32 total, highest contiguous stage 4). Raw official harness reports:
+  `harness-report-archive-433bd03.json` (archive of the final revision) and
+  `harness-report-fresh-clone-76a0887.json` (fresh clone of the submission
+  package commit).
 
 ## Disclosures
 
